@@ -254,6 +254,79 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
+/// Maximum Web Mercator bow (metres) tolerated on a longitude/latitude polygon edge before
+/// [`overlaps`] and [`gaps`] split it: well under [`SLIVER_WIDTH_M`] so long sloping edges with
+/// differing vertex densities still stay within a sliver's width of one another (#4503).
+const BOW_TOLERANCE_M: f64 = 0.0002;
+const MAX_BOW_SPLITS: u8 = 12;
+
+fn push_lonlat_edge(out: &mut Vec<geo::Coord<f64>>, a: Coord, b: Coord, pa: geo::Coord<f64>, pb: geo::Coord<f64>, depth: u8) {
+    // Horizontal and vertical lon/lat segments stay straight in Web Mercator, and beyond
+    // ±MAX_LAT the plane is linear in latitude.
+    let linear = a.x == b.x || a.y == b.y || (a.y.abs() > MAX_LAT && b.y.abs() > MAX_LAT);
+    if !linear && depth < MAX_BOW_SPLITS {
+        let mid = Coord::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let pm_c = lonlat_to_plane(mid);
+        let pm = geo::Coord { x: pm_c.x, y: pm_c.y };
+        let (dx, dy) = (pb.x - pa.x, pb.y - pa.y);
+        let len = dx.hypot(dy);
+        let bow = if len > 0.0 { ((dx * (pm.y - pa.y) - dy * (pm.x - pa.x)) / len).abs() } else { 0.0 };
+        let crosses_seam = a.y * b.y < 0.0 || (a.y.abs() <= MAX_LAT) != (b.y.abs() <= MAX_LAT);
+        if bow > BOW_TOLERANCE_M || crosses_seam {
+            push_lonlat_edge(out, a, mid, pa, pm, depth + 1);
+            push_lonlat_edge(out, mid, b, pm, pb, depth + 1);
+            return;
+        }
+    }
+    out.push(pb);
+}
+
+fn densified_ring(r: &[Coord]) -> geo::LineString<f64> {
+    let to_gc = |c: Coord| {
+        let m = lonlat_to_plane(c);
+        geo::Coord { x: m.x, y: m.y }
+    };
+    let Some(&first) = r.first() else { return geo::LineString::new(Vec::new()) };
+    let mut pts = Vec::with_capacity(r.len());
+    let mut prev = first;
+    let mut p_prev = to_gc(first);
+    pts.push(p_prev);
+    for &c in &r[1..] {
+        let pc = to_gc(c);
+        push_lonlat_edge(&mut pts, prev, c, p_prev, pc, 0);
+        prev = c;
+        p_prev = pc;
+    }
+    if r.len() >= 3 && prev != first {
+        push_lonlat_edge(&mut pts, prev, first, p_prev, to_gc(first), 0);
+    }
+    geo::LineString::new(pts)
+}
+
+fn polygons_for_area(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
+    if plane() != Plane::Analysis {
+        return polygons(ds, rows);
+    }
+    rows.iter()
+        .filter_map(|r| {
+            let Geometry::Polygon(polys) = ds.features.geometry(*r)? else { return None };
+            let mp = geo::MultiPolygon::new(
+                polys
+                    .iter()
+                    .filter_map(|rings| {
+                        let mut it = rings.iter();
+                        let outer = densified_ring(it.next()?);
+                        Some(geo::Polygon::new(outer, it.map(|ring| densified_ring(ring)).collect()))
+                    })
+                    .collect(),
+            )
+            .orient(Direction::Default);
+            let bb = mp.bounding_rect()?;
+            Some((*r, mp, bb))
+        })
+        .collect()
+}
+
 fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
     rows.iter()
         .filter_map(|r| {
@@ -299,7 +372,7 @@ fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
 /// Pairs of polygons that overlap (share area, not just an edge).
 pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
     let (rows, skipped) = usable(ds, rows);
-    let mut p = polygons(ds, &rows);
+    let mut p = polygons_for_area(ds, &rows);
     // Sweep from west to east: only polygons whose boxes overlap in x are compared.
     p.sort_by(|a, b| a.2.min().x.total_cmp(&b.2.min().x));
     let mut out = Vec::new();
@@ -344,7 +417,7 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
 /// until it is done; the holes after it are checked a polygon at a time.
 pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
     let (rows, skipped) = usable(ds, rows);
-    let all: Vec<geo::Polygon<f64>> = polygons(ds, &rows).into_iter().flat_map(|(_, m, _)| m.0).collect();
+    let all: Vec<geo::Polygon<f64>> = polygons_for_area(ds, &rows).into_iter().flat_map(|(_, m, _)| m.0).collect();
     let u = rustgis_data::overlay::union_all(all.iter());
     let mut out = Vec::new();
     for poly in &u.0 {
@@ -1933,8 +2006,10 @@ mod tests {
                     Coord::new(x, on(x) + if k == 6 { mid_dy } else { 0.0 })
                 })
                 .collect();
-            let mut north = vec![Coord::new(x2, y2), Coord::new(x2, 46.81), Coord::new(x1, 46.81), Coord::new(x1, y1)];
-            let mut south = vec![Coord::new(x1, y1), Coord::new(x1, 46.79), Coord::new(x2, 46.79), Coord::new(x2, y2)];
+            let top = y1.max(y2) + 0.01;
+            let bot = y1.min(y2) - 0.01;
+            let mut north = vec![Coord::new(x2, y2), Coord::new(x2, top), Coord::new(x1, top), Coord::new(x1, y1)];
+            let mut south = vec![Coord::new(x1, y1), Coord::new(x1, bot), Coord::new(x2, bot), Coord::new(x2, y2)];
             if swap_dense {
                 mid.reverse();
                 south.extend(mid);
@@ -1958,6 +2033,14 @@ mod tests {
         let swapped = pair(46.8006, 46.7997, true, 0.0);
         assert!(overlaps(&swapped, &[0, 1]).errors.is_empty());
         assert!(gaps(&swapped, &[0, 1]).errors.is_empty(), "sliver gap along sloping shared edge");
+        // A steep 45° shared edge over 9 km (Δφ ≈ 0.058°, ~1.2 m Web Mercator bow) also gives
+        // 0 errors for both overlaps and gaps once lon/lat edges are densified.
+        let steep_overlap = pair(46.80, 46.80 + 0.058, false, 0.0);
+        assert!(overlaps(&steep_overlap, &[0, 1]).errors.is_empty(), "45 deg sloping edge overlap");
+        assert!(gaps(&steep_overlap, &[0, 1]).errors.is_empty(), "45 deg sloping edge gap");
+        let steep_gap = pair(46.80, 46.80 + 0.058, true, 0.0);
+        assert!(overlaps(&steep_gap, &[0, 1]).errors.is_empty());
+        assert!(gaps(&steep_gap, &[0, 1]).errors.is_empty(), "45 deg swapped sloping edge gap");
         let level = pair(46.8, 46.8, false, 0.0);
         assert!(overlaps(&level, &[0, 1]).errors.is_empty());
         // Moving the middle vertex 1 m south creates a real overlap.

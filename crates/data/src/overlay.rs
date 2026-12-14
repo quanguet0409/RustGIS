@@ -254,7 +254,9 @@ fn offset_scale(pts: impl Iterator<Item = Point>, delta: f64) -> Option<f64> {
 }
 
 /// Removes parts narrower than `2 * half_width` from `mp` by eroding `-half_width` and dilating
-/// the surviving cores back by `+half_width`.
+/// the surviving cores back by `+half_width`. Drops polygons with non-finite coordinates or
+/// exteriors of fewer than three vertices; runs two outline passes without a Cancel check inside
+/// and returns `mp` unopened if the scale cannot resolve `half_width` or an outline step fails.
 pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
     if mp.0.is_empty() || !half_width.is_finite() || half_width <= 0.0 {
         return mp.clone();
@@ -304,7 +306,7 @@ pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
     }
     let Ok(dilated) = eroded.outline_custom_fixed_scale_as::<i64>(&OutlineStyle::new(delta), OverlayOptions::<f64, i64>::ogc(), scale)
     else {
-        return multipolygon(eroded, near);
+        return mp.clone();
     };
     multipolygon(dilated, near)
 }
