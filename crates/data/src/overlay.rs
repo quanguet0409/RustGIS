@@ -369,12 +369,23 @@ fn double_area(path: &[Point]) -> f64 {
 fn encloses_nothing(path: &[Point], double_area: f64, on: &Grid) -> bool {
     let length: f64 = path.iter().zip(path.iter().cycle().skip(1)).map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).sum();
     let some = on.step.is_some_and(|step| double_area.abs() > 2.0 * (2.0 * length + path.len() as f64 * step) * step);
-    let on_grid = || {
-        FloatOverlay::new_custom(on.adapter.clone(), OverlayOptions::<f64, i32>::ogc(), Default::default(), path.len())
-            .unsafe_add_source(path, ShapeType::Subject)
-            .overlay(OverlayRule::Subject, FillRule::NonZero)
-    };
-    !some && on_grid().is_empty()
+    if some {
+        return false;
+    }
+    match &on.adapter {
+        GridAdapter::I32(adapter) => {
+            FloatOverlay::new_custom(adapter.clone(), OverlayOptions::<f64, i32>::ogc(), Default::default(), path.len())
+                .unsafe_add_source(path, ShapeType::Subject)
+                .overlay(OverlayRule::Subject, FillRule::NonZero)
+                .is_empty()
+        }
+        GridAdapter::I64(adapter) => {
+            FloatOverlay::new_custom(adapter.clone(), OverlayOptions::<f64, i64>::ogc(), Default::default(), path.len())
+                .unsafe_add_source(path, ShapeType::Subject)
+                .overlay(OverlayRule::Subject, FillRule::NonZero)
+                .is_empty()
+        }
+    }
 }
 
 /// The union of `polys`, which may overlap and wind either way. Each ring is oriented by its signed
@@ -429,12 +440,14 @@ fn ordinary(v: f64) -> bool {
 /// [`union_all`] of polygons within range.
 fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone, fine: bool) -> MultiPolygon<f64> {
     let mut holed = false;
-    let mut on = Grid::of(polys.clone().inspect(|p| holed |= !p.interiors().is_empty()).flat_map(|p| &p.exterior().0).map(|c| [c.x, c.y]));
+    let mut on =
+        Grid::of(polys.clone().inspect(|p| holed |= !p.interiors().is_empty()).flat_map(|p| &p.exterior().0).map(|c| [c.x, c.y]), fine);
     let mut subject = rings(polys.clone(), &on);
     // A hole outside every exterior can make the grid coarser, one that holds fewer exteriors. Each
     // time round it is at least twice as coarse.
-    let coarser =
-        |subject: &[Vec<Point>], on: &Grid| holed.then(|| Grid::of(subject.iter().flatten().copied())).filter(|all| all.step > on.step);
+    let coarser = |subject: &[Vec<Point>], on: &Grid| {
+        holed.then(|| Grid::of(subject.iter().flatten().copied(), fine)).filter(|all| all.step > on.step)
+    };
     while let Some(all) = coarser(&subject, &on) {
         on = all;
         // Not two copies at a time.
@@ -446,19 +459,32 @@ fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone, fine: b
     overlay_with(subject, Vec::new(), OverlayRule::Subject, FillRule::Positive, fine)
 }
 
+#[derive(Clone)]
+enum GridAdapter {
+    I32(Adapter),
+    I64(FloatPointAdapter<Point, i64>),
+}
+
 /// The grid of points, and its step.
 struct Grid {
     step: Option<f64>,
-    adapter: Adapter,
+    adapter: GridAdapter,
 }
 
 impl Grid {
-    fn of(pts: impl Iterator<Item = Point>) -> Self {
+    fn of(pts: impl Iterator<Item = Point>, fine: bool) -> Self {
         // The corners of their extent have the same grid.
         let start = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let (lo, hi) = pts.fold(start, |(lo, hi), [x, y]| ([lo[0].min(x), lo[1].min(y)], [hi[0].max(x), hi[1].max(y)]));
         let corners = if lo[0] <= hi[0] { [lo, hi] } else { [[0.0; 2]; 2] };
-        Grid { step: grid_step(corners.iter().map(|&[x, y]| (x, y))), adapter: adapter(corners.iter()) }
+        if fine
+            && let Some(step) = grid_step_bits(corners.iter().map(|&[x, y]| (x, y)), 59.0)
+            && let Ok(i64_adapter) =
+                FloatPointAdapter::<Point, i64>::try_with_iter_and_scale_and_coordinate_bits(corners.iter(), step.recip(), 60)
+        {
+            return Grid { step: Some(step), adapter: GridAdapter::I64(i64_adapter) };
+        }
+        Grid { step: grid_step(corners.iter().map(|&[x, y]| (x, y))), adapter: GridAdapter::I32(adapter(corners.iter())) }
     }
 }
 
@@ -653,5 +679,19 @@ mod tests {
         let annulus = Polygon::new(ring(1000.0005), vec![ring(1000.0)]);
         assert!(annulus.unsigned_area() > 1.0);
         assert!(open(&MultiPolygon::new(vec![annulus]), 0.0005).0.is_empty());
+    }
+
+    #[test]
+    fn union_all_fine_keeps_holes_of_exterior_thinner_than_i32_step() {
+        // An exterior 0.02 units tall on a 2e7 extent is narrower than the ~0.031 i32 grid step,
+        // so `union_all` drops its hole via `encloses_nothing`; `union_all_fine` evaluates
+        // `encloses_nothing` on the i64 grid and keeps the hole intact.
+        let holed = Polygon::new(
+            LineString::from(vec![(0.0, 0.0), (1000.0, 0.0), (1000.0, 0.02), (0.0, 0.02), (0.0, 0.0)]),
+            vec![LineString::from(vec![(10.0, 0.005), (990.0, 0.005), (990.0, 0.015), (10.0, 0.015), (10.0, 0.005)])],
+        );
+        let far = geo::Rect::new((20_000_000.0, 0.0), (20_000_100.0, 100.0)).to_polygon();
+        let fine = union_all_fine([&holed, &far]);
+        assert!(fine.0.iter().any(|p| !p.interiors().is_empty()), "fine union must keep thin exterior's hole");
     }
 }
