@@ -420,7 +420,8 @@ fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
     a.min().x <= b.max().x && b.min().x <= a.max().x && a.min().y <= b.max().y && b.min().y <= a.max().y
 }
 
-/// Pairs of polygons that overlap (share area, not just an edge). Hairline bands narrower than
+/// Pairs of polygons that overlap (share area, not just an edge). Preparing polygon boxes looks at
+/// no Cancel; candidate pairs look at Cancel in both loops. Hairline bands narrower than
 /// [`sliver_width`] (1 mm) are stripped with [`rustgis_data::overlay::open`] before checking
 /// [`least_area`]; on extreme extents where `open` falls back to the unopened input, a sliver
 /// above 1 m² is kept conservatively.
@@ -429,7 +430,6 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
 }
 
 fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checked {
-    use geo::CoordsIter;
     let (rows, skipped) = usable(ds, rows);
     let analysis = plane() == Plane::Analysis;
     let mut p: Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>, bool)> =
@@ -458,45 +458,50 @@ fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Ch
             if past_limit(work) {
                 return Checked { skipped, ..Checked::partial(out) };
             }
-            if !rects_touch(ba, bb) || !a.intersects(b) {
+            if !rects_touch(ba, bb) {
                 continue;
             }
-            // Use the `i64` grid upfront when the `i32` grid step exceeds half `sliver_width` so
-            // genuine >= 1 mm overlaps in large-extent layers do not snap shut before re-check.
-            let coarse = rustgis_data::overlay::grid_step(a.0.iter().chain(&b.0).flat_map(|poly| poly.coords_iter()).map(|c| (c.x, c.y)))
-                .is_some_and(|s| s > half_w);
-            let inter = if coarse { rustgis_data::overlay::intersection_fine(a, b) } else { a.intersection(b) };
-            if inter.unsigned_area() > least_area() {
-                // Densify bowing lon/lat edges in the analysis plane on `i64` so Web Mercator
-                // curvature does not create a >1 mm spurious band.
-                let inter = if *dense_a_needed || *dense_b_needed {
-                    let da = dense_a.get_or_insert_with(|| {
-                        let mut budget = SplitBudget { left: split_budget, complete: true };
-                        densified_multipolygon_budget(ds, *ra, &mut budget).map(|m| (m, budget.complete))
-                    });
-                    let mut budget_b = SplitBudget { left: split_budget, complete: true };
-                    let db = densified_multipolygon_budget(ds, *rb, &mut budget_b).map(|m| (m, budget_b.complete));
-                    match (da.as_ref(), db.as_ref()) {
-                        (Some((da, true)), Some((db, true))) => rustgis_data::overlay::intersection_fine(da, db),
-                        _ => {
-                            // Do not produce a definitive overlap from partially densified edges.
-                            complete = false;
-                            continue;
-                        }
+            let inter = if *dense_a_needed || *dense_b_needed {
+                // Densify before intersecting so overlaps hidden under a sparse chord are not
+                // rejected by an un-densified intersection check.
+                let da = dense_a.get_or_insert_with(|| {
+                    let mut budget = SplitBudget { left: split_budget, complete: true };
+                    densified_multipolygon_budget(ds, *ra, &mut budget).map(|m| (m, budget.complete))
+                });
+                let mut budget_b = SplitBudget { left: split_budget, complete: true };
+                let db = densified_multipolygon_budget(ds, *rb, &mut budget_b).map(|m| (m, budget_b.complete));
+                match (da.as_ref(), db.as_ref()) {
+                    (Some((da, true)), Some((db, true))) if da.intersects(db) => rustgis_data::overlay::intersection_fine(da, db),
+                    (Some((_, true)), Some((_, true))) => continue,
+                    _ => {
+                        // Do not produce a definitive overlap from partially densified edges.
+                        complete = false;
+                        continue;
                     }
+                }
+            } else {
+                if !a.intersects(b) {
+                    continue;
+                }
+                // `grid_step` depends only on the pair's combined bounding box; use `i64` when
+                // `i32` endpoint rounding could shift a near-1 mm overlap across `sliver_width`.
+                let pair_corners =
+                    [(ba.min().x.min(bb.min().x), ba.min().y.min(bb.min().y)), (ba.max().x.max(bb.max().x), ba.max().y.max(bb.max().y))];
+                if rustgis_data::overlay::grid_step(pair_corners.into_iter()).is_some_and(|s| s > half_w * 0.1) {
+                    rustgis_data::overlay::intersection_fine(a, b)
                 } else {
-                    inter
-                };
-                if inter.unsigned_area() > least_area() {
-                    // Shared edges leave slivers of floating-point area, and sloping
-                    // longitude/latitude edges curve in the analysis plane: strip bands thinner
-                    // than a sliver before checking against 1 m² and placing the error marker.
-                    let real = rustgis_data::overlay::open(&inter, half_w);
-                    if real.unsigned_area() > least_area() {
-                        out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
-                        if out.len() >= MAX_ERRORS {
-                            return Checked { skipped, ..Checked::partial(out) };
-                        }
+                    a.intersection(b)
+                }
+            };
+            if inter.unsigned_area() > least_area() {
+                // Shared edges leave slivers of floating-point area, and sloping
+                // longitude/latitude edges curve in the analysis plane: strip bands thinner
+                // than a sliver before checking against 1 m² and placing the error marker.
+                let real = rustgis_data::overlay::open(&inter, half_w);
+                if real.unsigned_area() > least_area() {
+                    out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
+                    if out.len() >= MAX_ERRORS {
+                        return Checked { skipped, ..Checked::partial(out) };
                     }
                 }
             }
@@ -546,7 +551,7 @@ fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checke
     }
     let half_w = sliver_width() * 0.5;
     let global_coarse = rustgis_data::overlay::grid_step(prepared.iter().flat_map(|poly| poly.coords_iter()).map(|c| (c.x, c.y)))
-        .is_some_and(|s| s > half_w);
+        .is_some_and(|s| s > half_w * 0.1);
     let u = if global_coarse {
         rustgis_data::overlay::union_all_fine(prepared.iter())
     } else {
@@ -2201,6 +2206,11 @@ mod tests {
         // Moving the middle vertex 1 m north creates a real gap between them.
         let real_gap = pair(46.8006, 46.7997, false, 1.0 / 111_320.0);
         assert_eq!(gaps(&real_gap, &[0, 1]).errors.len(), 1);
+        // Moving the south polygon's bumped vertices 10 cm north on a steep 45° edge keeps them
+        // ~1.1 m south of the north polygon's un-densified chord, so raw intersection is empty;
+        // densifying before the intersection check still catches the real overlap.
+        let hidden_bump_ov = pair(46.8, 46.858, true, 0.1 / 111_320.0);
+        assert_eq!(overlaps(&hidden_bump_ov, &[0, 1]).errors.len(), 1);
     }
 
     #[test]
@@ -2302,7 +2312,7 @@ mod tests {
     #[test]
     fn world_scale_layer_keeps_1mm_threshold_for_real_narrow_gaps_and_overlaps() {
         // A distant polygon in South America stretches the layer extent to world scale (where
-        // `i32` `grid_step` is centimetres), yet a 3 cm × 1 km (30 m²) real overlap or gap in
+        // `i32` `grid_step` is centimetres), yet a 1 cm × 1 km (10 m²) real overlap or gap in
         // Europe is still caught because `sliver_width()` stays 1 mm and re-checks use `i64`.
         let c = Coord::new;
         let dx = 1_000.0 / 76_000.0; // ~1 km east-west at 46.8°N
@@ -2353,6 +2363,35 @@ mod tests {
             proj_ds.push(Some(Geometry::Polygon(vec![vec![outer, hole_195mm]])), vec![]);
             proj_ds.push(Some(Geometry::Polygon(vec![vec![far]])), vec![]);
             assert_eq!(gaps(&proj_ds, &[0, 1]).errors.len(), 1, "1.95 mm × 2,048 m gap must survive at 2,097 km extent");
+
+            // Near the 1 mm boundary over a 524,288 m span (`i32` step ≈ 0.488 mm), ordinary-grid
+            // rounding could shrink a 1.1 mm band below 1 mm; switching to `i64` past `0.05 mm`
+            // keeps both overlaps and gaps intact.
+            let mut near_ov = Dataset::new("po", GeometryType::Polygon, vec![]);
+            near_ov.push(
+                Some(Geometry::Polygon(vec![vec![vec![
+                    c(0.0, -10.0),
+                    c(524_288.0, -10.0),
+                    c(524_288.0, 0.0011),
+                    c(0.0, 0.0011),
+                    c(0.0, -10.0),
+                ]]])),
+                vec![],
+            );
+            near_ov.push(
+                Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(524_288.0, 0.0), c(524_288.0, 10.0), c(0.0, 10.0), c(0.0, 0.0)]]])),
+                vec![],
+            );
+            assert_eq!(overlaps(&near_ov, &[0, 1]).errors.len(), 1, "1.1 mm overlap across 524 km");
+            let mut near_gap = Dataset::new("pg", GeometryType::Polygon, vec![]);
+            near_gap.push(
+                Some(Geometry::Polygon(vec![vec![
+                    vec![c(0.0, -10.0), c(524_288.0, -10.0), c(524_288.0, 10.0), c(0.0, 10.0), c(0.0, -10.0)],
+                    vec![c(100.0, 0.0), c(100.0, 0.0011), c(2_148.0, 0.0011), c(2_148.0, 0.0), c(100.0, 0.0)],
+                ]])),
+                vec![],
+            );
+            assert_eq!(gaps(&near_gap, &[0]).errors.len(), 1, "1.1 mm × 2,048 m gap in 524 km extent");
         }
     }
 
