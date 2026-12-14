@@ -196,6 +196,8 @@ pub struct State {
     sort_is_default: bool,
     /// The asset chosen for each item.
     pub chosen: Vec<String>,
+    /// The items ticked for download, by collection and id: only those in the list count.
+    pub ticked: std::collections::BTreeSet<(String, String)>,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -277,6 +279,7 @@ impl Default for State {
             asked_sort: None,
             sort_is_default: false,
             chosen: Vec::new(),
+            ticked: Default::default(),
             details: None,
             json: None,
             counted: false,
@@ -2230,6 +2233,10 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         return;
     }
     want_thumbs(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !PHONE {
+        download_row(app, ui);
+    }
     let (mut zoom, mut add, mut details) = (None, None, None);
     // The view picked on an open card (true: JSON), whether Copy was clicked, and whether Cancel.
     let (mut view, mut copy, mut cancel) = (None::<bool>, false, false);
@@ -2268,7 +2275,21 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                         _ => {}
                     }
                     ui.vertical(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&item.id).strong()).truncate());
+                        ui.horizontal(|ui| {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if !PHONE {
+                                let key = (item.collection.clone(), item.id.clone());
+                                let mut on = st.ticked.contains(&key);
+                                if ui.checkbox(&mut on, "").on_hover_text(tl!("Select for download")).changed() {
+                                    if on {
+                                        st.ticked.insert(key);
+                                    } else {
+                                        st.ticked.remove(&key);
+                                    }
+                                }
+                            }
+                            ui.add(egui::Label::new(egui::RichText::new(&item.id).strong()).truncate());
+                        });
                         let date = item.datetime.get(..10).unwrap_or(&item.datetime);
                         let cloud = item.cloud.map(|c| format!("☁ {c:.0}%"));
                         let line: Vec<&str> = [item.collection.as_str(), date, cloud.as_deref().unwrap_or("")]
@@ -2459,6 +2480,62 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let key = app.ui.stac.chosen.get(i).cloned().unwrap_or_default();
         add_item_asset(app, &item, Some(key.as_str()).filter(|k| !k.is_empty()));
     }
+}
+
+/// A phone has no folder to pick, so it offers no download.
+#[cfg(not(target_arch = "wasm32"))]
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// Select all, None and Download selected, above the results.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    let st = &mut app.ui.stac;
+    let count = st.items.iter().filter(|i| st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
+    let mut go = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(tl!("Select all")).clicked() {
+            st.ticked = st.items.iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
+        }
+        if ui.add_enabled(count > 0, egui::Button::new(tl!("Select none"))).clicked() {
+            st.ticked.clear();
+        }
+        let label = i18n::fmt("Download selected ({n})…", &[("n", &count.to_string())]);
+        go =
+            ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
+    });
+    if go && let Some(folder) = crate::dialogs::pick_folder() {
+        let st = &app.ui.stac;
+        let params = download_params(&st.items, &st.chosen, &st.ticked, &folder);
+        app.ui.stac.error = app.run("stac.download", params).err();
+    }
+}
+
+/// `stac.download`'s parameters for the ticked items, each with the asset chosen on its card. An
+/// item from a local or private network goes by its address, to be read again: given whole, its
+/// files would have to be public.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_params(
+    items: &[Item],
+    chosen: &[String],
+    ticked: &std::collections::BTreeSet<(String, String)>,
+    folder: &str,
+) -> serde_json::Value {
+    let items: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| ticked.contains(&(i.collection.clone(), i.id.clone())))
+        .map(|(n, i)| {
+            let mut given = match &i.url {
+                Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
+                _ => stac::item_json(i),
+            };
+            if let (Some(key), Some(map)) = (chosen.get(n).filter(|k| !k.is_empty()), given.as_object_mut()) {
+                map.insert("asset".into(), json!(key));
+            }
+            given
+        })
+        .collect();
+    json!({"items": items, "folder": folder})
 }
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
@@ -2969,6 +3046,26 @@ fn links_unusable(n: usize) -> String {
 mod tests {
     use super::*;
     use crate::RustGisApp;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_the_ticked_items_are_downloaded_each_with_its_chosen_asset() {
+        let public = json_test_item(true);
+        let mut local = public.clone();
+        local.id = "local".into();
+        local.origin_reach = Reach::Local;
+        local.url = Some("http://10.0.0.5/local.json".into());
+        let mut unticked = public.clone();
+        unticked.id = "not this one".into();
+        let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
+        let chosen = ["visual".to_string(), String::new(), "data".to_string()];
+        let p = download_params(&[public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        assert_eq!(p["folder"], "tiles");
+        let items = p["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{p}");
+        assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
+        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+    }
 
     #[test]
     fn switched_off_dates_and_cloud_limit_are_not_sent() {
