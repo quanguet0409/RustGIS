@@ -512,22 +512,20 @@ fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Ch
 
 /// Holes in the union of a layer's polygons that no polygon covers (the outer boundary isn't a
 /// gap). Preparing polygons looks at Cancel per feature (densifying bowing lon/lat edges under a
-/// [`rustgis_data::memory::planned`] split budget so edges cannot hide gaps under un-densified
-/// chords); the union itself (run on `i64` when the global `i32` grid step exceeds half
-/// [`sliver_width`], so real `>= 1 mm` gaps never round shut) is one step without an internal
+/// fixed per-feature [`MAX_DENSIFY_SPLITS`] split budget so edges cannot hide gaps under
+/// un-densified chords); the union itself (run on `i64` when the global `i32` grid step exceeds
+/// `0.05 * sliver_width`, so real `>= 1 mm` gaps never round shut) is one step without an internal
 /// Cancel check; each hole after it is checked with [`crate::control::cancelled`] and
 /// [`crate::control::reached`]. On extreme extents where [`rustgis_data::overlay::open`] falls
 /// back, a sliver above 1 m² is kept conservatively.
 pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
-    let split_budget = rustgis_data::memory::planned(MAX_DENSIFY_SPLITS, 16 * MAX_DENSIFY_SPLITS, 16);
-    gaps_with_budget(ds, rows, split_budget)
+    gaps_with_budget(ds, rows, MAX_DENSIFY_SPLITS)
 }
 
 fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checked {
     use geo::CoordsIter;
     let (rows, skipped) = usable(ds, rows);
     let analysis = plane() == Plane::Analysis;
-    let mut budget = SplitBudget { left: split_budget, complete: true };
     let mut prepared = Vec::with_capacity(rows.len());
     crate::control::begin(rows.len());
     for (idx, &r) in rows.iter().enumerate() {
@@ -535,6 +533,7 @@ fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checke
             return Checked { skipped, ..Checked::partial(Vec::new()) };
         }
         crate::control::reached(idx);
+        let mut budget = SplitBudget { left: split_budget, complete: true };
         let mp = if analysis && needs_densify(ds, r) {
             densified_multipolygon_budget(ds, r, &mut budget)
         } else {
