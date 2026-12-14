@@ -438,6 +438,9 @@ pub struct Layer {
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
     pub levels_unread: LevelsUnread,
+    /// Repairs of this layer's saved strokes, kept until its reader reports them.
+    #[serde(skip)]
+    pub stroke_reads: StrokeReads,
 }
 
 /// How many of a layer's fill and outline levels were read as other than saved
@@ -448,14 +451,24 @@ pub struct LevelsUnread {
     pub in_renderer: u32,
 }
 
+/// Saved stroke repairs, with the renderer's share kept for styles imported from this layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrokeReads {
+    pub all: symbology::StrokeRepairs,
+    pub renderer: symbology::StrokeRepairs,
+}
+
 thread_local! {
+    /// Stroke repairs of the renderer currently read for a layer.
+    static RENDERER_STROKES: std::cell::Cell<symbology::StrokeRepairs> = const { std::cell::Cell::new(symbology::StrokeRepairs { dropped: 0, adjusted: 0 }) };
     /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
     static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A layer's renderer, its levels read as other than saved counted apart too.
 fn de_renderer_counted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Renderer, D::Error> {
-    let (read, n) = fills::counted_within(|| Renderer::deserialize(d));
+    let ((read, strokes), n) = fills::counted_within(|| symbology::counted_stroke_repairs_within(|| Renderer::deserialize(d)));
+    RENDERER_STROKES.set(strokes);
     RENDERER_LEVELS.set(n);
     read
 }
@@ -469,11 +482,14 @@ impl Serialize for Layer {
 impl<'de> Deserialize<'de> for Layer {
     /// Read as saved, keeping the count of its own levels read as other than saved.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (read, all) = fills::counted(|| Layer::deserialize(d));
+        RENDERER_STROKES.take();
+        let ((read, strokes), all) = fills::counted(|| symbology::counted_stroke_repairs(|| Layer::deserialize(d)));
+        let renderer_strokes = RENDERER_STROKES.take();
         let in_renderer = RENDERER_LEVELS.take();
         let mut layer = read?;
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        layer.stroke_reads = StrokeReads { all: strokes, renderer: renderer_strokes };
         Ok(layer)
     }
 }
@@ -489,6 +505,12 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
+    /// Clears transient read repairs after their retained layer has reported them.
+    pub fn clear_read_counts(&mut self) {
+        self.levels_unread = LevelsUnread::default();
+        self.stroke_reads = StrokeReads::default();
+    }
+
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
     /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
     pub fn needs_wkt(&self) -> bool {
@@ -563,6 +585,7 @@ impl Layer {
             geometry_kinds: _,
             geometry_rev: _,
             levels_unread: _,
+            stroke_reads: _,
         } = self;
         dataset.needs_wkt() || source.as_ref().is_some_and(source::SourceLayer::needs_wkt)
     }
@@ -855,6 +878,7 @@ impl Layer {
             drawn: DrawnBy::default(),
             geometry_rev: 0,
             levels_unread: LevelsUnread::default(),
+            stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
         }
@@ -1280,6 +1304,20 @@ impl Layer {
         self.load_all_with_notices(limit).map(Self::counted_report)
     }
 
+    /// [`Layer::load_all_counted`] of only the fields at `keep` (places in the layer's fields, in
+    /// ascending order) and no geometry, for a tool that reads nothing else of the layer: the
+    /// fields keep the layer's names and types. `None` when the source can't leave the rest
+    /// unread ([`rustgis_data::source::materialize_fields`]), and the caller reads it whole.
+    pub fn load_fields_counted(&self, keep: &[usize]) -> Result<Option<(Dataset, Unreadable)>, String> {
+        // An open source that can't is read whole without opening a copy only to be turned down.
+        if self.source.as_ref().is_none_or(|s| s.is_open() && !s.reads_fields(keep)) {
+            return Ok(None);
+        }
+        let Some(copy) = self.open_source()?.filter(|copy| copy.reads_fields(keep)) else { return Ok(None) };
+        let read = || copy.read_fields(keep).unwrap_or_else(|| Err("the layer's source can't read some fields alone".into()));
+        self.read_source_kept(&copy, Some(keep), read).map(|r| Some(Self::counted_report(r)))
+    }
+
     /// Reads a complete subset when the source can provide it and the caller can bound the
     /// request in the source's coordinates. Returns `None` when a whole read is needed.
     pub fn load_extent_counted(
@@ -1327,6 +1365,16 @@ impl Layer {
         copy: &source::SourceLayer,
         read: impl FnOnce() -> Result<(Dataset, rustgis_data::ReadReport), String>,
     ) -> Result<(Dataset, rustgis_data::ReadReport), String> {
+        self.read_source_kept(copy, None, read)
+    }
+
+    /// [`Layer::read_source_reported`] of a read that holds only the fields at `keep`, when given.
+    fn read_source_kept(
+        &self,
+        copy: &source::SourceLayer,
+        keep: Option<&[usize]>,
+        read: impl FnOnce() -> Result<(Dataset, rustgis_data::ReadReport), String>,
+    ) -> Result<(Dataset, rustgis_data::ReadReport), String> {
         // Refuse an incompatible header before reading an arbitrarily large source's rows.
         let fields = copy.info().map(|info| self.fields_from_source(&info.fields, info.format)).transpose()?;
         let (mut ds, mut report) = read()?;
@@ -1350,7 +1398,10 @@ impl Layer {
         }
         if let Some(fields) = fields {
             report.messages.extend(self.added_source_fields_note(&fields).map(|n| n.prefixed(&self.name)));
-            ds.fields = fields;
+            ds.fields = match keep {
+                Some(keep) => keep.iter().filter_map(|&k| fields.get(k).cloned()).collect(),
+                None => fields,
+            };
         }
         ds.source = self.dataset.source.clone();
         Ok((ds, report))
@@ -5061,6 +5112,7 @@ impl Layer {
             geometry_kinds: _,
             geometry_rev: _,
             levels_unread: _,
+            stroke_reads: _,
             replacement_rev: _,
             diagram: _,
         } = self;
@@ -5779,6 +5831,7 @@ mod tests {
         let text = serde_json::to_string(&l).unwrap();
         let back: Layer = serde_json::from_str(&text).unwrap();
         assert_eq!(back.line_strokes.len(), symbology::MAX_STROKES);
+        assert_eq!(back.stroke_reads.all, symbology::StrokeRepairs { dropped: 4984, adjusted: 32 });
         assert!(
             back.line_strokes.iter().all(|st| st.width == Some(symbology::MAX_STROKE_WIDTH) && st.offset == -symbology::MAX_STROKE_OFFSET)
         );
