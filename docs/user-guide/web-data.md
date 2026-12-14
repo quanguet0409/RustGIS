@@ -116,9 +116,11 @@ rustgis-cli run --cmd 'stac.search={"collections":"sentinel-2-c1-l2a","bbox":[7.
 
 On the desktop, tick the box beside each result you want (**Select all** ticks them all), then
 choose **Download selected** and a folder. Each ticked item saves the asset chosen on its card,
-with progress by file and Cancel. Cancelling removes what that run had saved. A file already in
-the folder under the same name is kept and not fetched again, and a notice says how many. Items
-that fail are named in a notice and the others are saved. A file over 512 MB is not downloaded.
+with progress by file and Cancel. Cancelling removes what that run had saved. Each file's name ends
+in a short code made from its address, so files from different places don't overwrite each other;
+a file already downloaded from the same address is kept and not fetched again, and a notice says
+how many. A very long name is cut short, and a notice says so. Items that fail are named in a notice and the others are saved. A file over 512 MB is not
+downloaded. An item on a private network that has no address of its own can't be ticked.
 The files are saved, not added to the map: add them with **Add Data**.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns

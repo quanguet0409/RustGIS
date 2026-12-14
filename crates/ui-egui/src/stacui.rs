@@ -2279,8 +2279,17 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                             #[cfg(not(target_arch = "wasm32"))]
                             if !PHONE {
                                 let key = (item.collection.clone(), item.id.clone());
-                                let mut on = st.ticked.contains(&key);
-                                if ui.checkbox(&mut on, "").on_hover_text(tl!("Select for download")).changed() {
+                                let can = downloadable(item);
+                                let mut on = can && st.ticked.contains(&key);
+                                let tick = ui
+                                    .add_enabled(can, egui::Checkbox::without_text(&mut on))
+                                    .on_hover_text(tl!("Select for download"))
+                                    .on_disabled_hover_text(tl!(
+                                        "This item is on a private network and has no address to read it from again: add it instead"
+                                    ));
+                                let name = i18n::fmt("Select {id} for download", &[("id", &item.id)]);
+                                tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, can, on, &name));
+                                if tick.changed() {
                                     if on {
                                         st.ticked.insert(key);
                                     } else {
@@ -2486,15 +2495,22 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
 #[cfg(not(target_arch = "wasm32"))]
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
+/// Whether an item can be downloaded: one from a local or private network is read again from its
+/// address, so it needs one.
+#[cfg(not(target_arch = "wasm32"))]
+fn downloadable(item: &Item) -> bool {
+    item.origin_reach == Reach::Public || item.url.is_some()
+}
+
 /// Select all, None and Download selected, above the results.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
-    let count = st.items.iter().filter(|i| st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
+    let count = st.items.iter().filter(|i| downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
     let mut go = false;
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
-            st.ticked = st.items.iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
+            st.ticked = st.items.iter().filter(|i| downloadable(i)).map(|i| (i.collection.clone(), i.id.clone())).collect();
         }
         if ui.add_enabled(count > 0, egui::Button::new(tl!("Select none"))).clicked() {
             st.ticked.clear();
@@ -2523,7 +2539,7 @@ fn download_params(
     let items: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, i)| ticked.contains(&(i.collection.clone(), i.id.clone())))
+        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())))
         .map(|(n, i)| {
             let mut given = match &i.url {
                 Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
@@ -3065,6 +3081,11 @@ mod tests {
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        // A local item with no address of its own can't be read again, so it can't be ticked.
+        let mut nameless = json_test_item(true);
+        nameless.origin_reach = Reach::Local;
+        nameless.url = None;
+        assert!(!downloadable(&nameless) && downloadable(&public));
     }
 
     #[test]

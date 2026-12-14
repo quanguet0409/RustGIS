@@ -14,14 +14,14 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
             .export("Download STAC Assets", download_work)
             .params(
-                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already there under the same name is kept and not fetched again), "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
+                r#"{"items": [STAC items as stac.search returns them, or {"url": an item's address}, each with its own "asset"?: key], "asset"?: key for those without one (default: each item's, as stac.addAsset picks it), "folder": where the files are saved (made when missing; a file already downloaded there from the same address is kept and not fetched again), "anonymous"?: bool (read without any saved login or implicit credentials)}"#,
             ),
     ]
 }
 
 #[cfg(target_arch = "wasm32")]
 fn download_work(_: &Session, _: &Value) -> Result<Work, String> {
-    Err("Downloading STAC assets to a folder is on the desktop".into())
+    Err("the web app can't save to a folder; download STAC assets in the desktop app".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +34,7 @@ mod desktop {
 
     use rustgis_data::loss::{LossCode, Note, Notes};
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     use super::super::exports::Wrote;
     use super::*;
@@ -47,10 +48,13 @@ mod desktop {
     const FILE_WAIT: Duration = Duration::from_secs(1800);
     /// The failed files a notice names, the rest counted.
     const NAMED: usize = 3;
-    /// The longest file name made.
+    /// The most bytes of a file name before its digest and extension: file systems limit bytes.
     const MAX_NAME: usize = 150;
 
     pub(super) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
+        if s.downloads_files() {
+            return Err("the web app can't save to a folder; download STAC assets in the desktop app".into());
+        }
         let items =
             p.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or("give items (STAC items, or their addresses)")?;
         if items.len() > MAX_ITEMS {
@@ -64,12 +68,13 @@ mod desktop {
         Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous)))
     }
 
-    /// The files and folder one run made, taken away again unless it finishes: a cancelled export
+    /// The files and folders one run made, taken away again unless it finishes: a cancelled export
     /// leaves nothing behind.
     #[derive(Default)]
     struct Made {
         files: Vec<PathBuf>,
-        folder: Option<PathBuf>,
+        /// Deepest first.
+        folders: Vec<PathBuf>,
     }
 
     impl Drop for Made {
@@ -78,7 +83,7 @@ mod desktop {
                 let _ = std::fs::remove_file(file);
             }
             // Only an empty folder is removed.
-            if let Some(folder) = &self.folder {
+            for folder in &self.folders {
                 let _ = std::fs::remove_dir(folder);
             }
         }
@@ -88,20 +93,25 @@ mod desktop {
         rustgis_data::progress::begin(items.len());
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let mut made = Made::default();
-        made.folder = (!folder.exists()).then(|| folder.to_path_buf());
+        made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed) = (Vec::new(), Vec::new());
-        let mut reused = 0usize;
+        let (mut reused, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             match one(given, asset, folder, anonymous) {
-                Ok((path, had)) => {
-                    if had {
-                        reused += 1;
-                    } else {
-                        made.files.push(path.clone());
+                Ok((path, had, cut)) => {
+                    let saved = path.display().to_string();
+                    // Two ticked items may name one address: one file, counted once.
+                    if !files.contains(&saved) {
+                        if had {
+                            reused += 1;
+                        } else {
+                            made.files.push(path);
+                        }
+                        files.push(saved);
+                        shortened += usize::from(cut);
                     }
-                    files.push(path.display().to_string());
                 }
                 Err((name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
             }
@@ -113,13 +123,19 @@ mod desktop {
         let downloaded = files.len() - reused;
         // Finished: what it made stays.
         made.files.clear();
-        made.folder = None;
+        made.folders.clear();
         let mut notes = Notes::new();
         if reused > 0 {
             notes.push(Note::plain(format!(
-                "{reused} file(s) were already in {} under the same name: kept, not fetched again",
+                "{reused} file(s) had already been downloaded to {}: kept, not fetched again",
                 folder.display()
             )));
+        }
+        if shortened > 0 {
+            notes.push(Note::loss(
+                LossCode::ChangedCut,
+                format!("{shortened} file name(s) were too long and were cut short in {}", folder.display()),
+            ));
         }
         if !failed.is_empty() {
             notes.push(Note::loss(
@@ -151,9 +167,9 @@ mod desktop {
         text
     }
 
-    /// Saves one item's asset, saying where it is and whether it was there already; a failure
-    /// gives the item's id when it was read.
-    fn one(given: &Value, asset: Option<&str>, folder: &Path, anonymous: bool) -> Result<(PathBuf, bool), (Option<String>, String)> {
+    /// Saves one item's asset, saying where it is, whether it was there already and whether its
+    /// name was cut short; a failure gives the item's id when it was read.
+    fn one(given: &Value, asset: Option<&str>, folder: &Path, anonymous: bool) -> Result<(PathBuf, bool, bool), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
@@ -164,22 +180,25 @@ mod desktop {
             return Err(fail(format!("its {key} asset is not at a web address")));
         }
         let media = item.pick(Some(&key)).map(|a| a.media_type.clone()).unwrap_or_default();
-        let path = folder.join(file_name(&item.id, &href, &media));
+        let (name, cut) = file_name(&item.id, &href, &media);
+        let path = folder.join(name);
         if path.is_file() {
-            return Ok((path, true));
+            return Ok((path, true, cut));
         }
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
         let bytes = cache::download_blocking_with_origin_within(&url, cache::MAX_DOWNLOAD, FILE_WAIT, &[], ceiling).map_err(fail)?.bytes;
         rustgis_data::io::write_atomic(&path, &bytes).map_err(|e| fail(e.to_string()))?;
-        Ok((path, false))
+        Ok((path, false, cut))
     }
 
     /// A file name for an item's asset, from text that is hostile: the address's last part, with
-    /// the item's id in front unless it already holds it, so that two items' `B04.tif` differ and
-    /// a later download doesn't take one for the other.
-    pub(super) fn file_name(id: &str, href: &str, media: &str) -> String {
+    /// the item's id in front unless it starts with it, then a short digest of the whole address.
+    /// Different addresses never share a name, in this run or a later one, so a file already there
+    /// is the one asked for (ids repeat between collections and catalogs). Also says whether the
+    /// name was too long and lost its end, which keeps the id in front.
+    pub(super) fn file_name(id: &str, href: &str, media: &str) -> (String, bool) {
         let address = href.split(['?', '#']).next().unwrap_or_default();
         let last = clean(address.rsplit('/').next().unwrap_or_default());
         let id = clean(id);
@@ -190,18 +209,22 @@ mod desktop {
             _ if media.contains("las") => "laz".into(),
             _ => "dat".into(),
         };
-        let whole = if !id.is_empty() && !stem.contains(&id) { format!("{id}_{stem}") } else { stem.to_string() };
-        // The end tells items of one collection apart, so it is what is kept of a long name.
-        let skip = whole.chars().count().saturating_sub(MAX_NAME);
-        let whole: String = whole.chars().skip(skip).collect();
-        let whole = whole.trim_matches(['.', '_']);
+        let named = id.is_empty() || stem == id || stem.starts_with(&format!("{id}_"));
+        let whole = if named { stem.to_string() } else { format!("{id}_{stem}") };
+        let mut end = whole.len().min(MAX_NAME);
+        while !whole.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = end < whole.len();
+        let whole = whole.get(..end).unwrap_or_default().trim_matches(['.', '_']);
         let whole = if whole.is_empty() { "asset" } else { whole };
         let device = whole.split('.').next().unwrap_or_default().to_ascii_uppercase();
         let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || (device.len() == 4
                 && (device.starts_with("COM") || device.starts_with("LPT"))
                 && device.ends_with(|c: char| c.is_ascii_digit()));
-        format!("{}{whole}.{extension}", if reserved { "_" } else { "" })
+        let digest: String = Sha256::digest(href.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+        (format!("{}{whole}_{digest}.{extension}", if reserved { "_" } else { "" }), cut)
     }
 
     /// Letters, digits, `.`, `-` and `_`; anything else (a separator, a drive's colon) is `_`.
@@ -215,14 +238,30 @@ mod desktop {
 
         #[test]
         fn names_stay_inside_the_folder_and_tell_items_apart() {
-            assert_eq!(file_name("T1", "https://x.org/a/B04.tif?sig=1", ""), "T1_B04.tif");
-            assert_eq!(file_name("N123E456", "https://x.org/N123E456_dem.tif", ""), "N123E456_dem.tif");
-            assert_eq!(file_name("../..", "https://x.org/..", "image/tiff; application=geotiff"), "asset.tif");
-            assert_eq!(file_name("con", "https://x.org/con", ""), "_con.dat");
-            let long = file_name(&"a".repeat(500), "https://x.org/b.tif", "");
-            assert_eq!(long.len(), MAX_NAME + 4);
-            assert!(long.ends_with("_b.tif"), "{long}");
-            for name in [file_name("a\\b:c", "https://x.org/%2e%2e%5cq.tif", ""), file_name("", "", "")] {
+            // The readable part, and the eight hex digits of the address between it and the extension.
+            let parts = |id: &str, href: &str, media: &str| {
+                let (name, cut) = file_name(id, href, media);
+                assert!(!cut, "{name}");
+                let (stem, extension) = name.rsplit_once('.').unwrap();
+                let (stem, digest) = stem.rsplit_once('_').unwrap();
+                assert!(digest.len() == 8 && digest.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+                format!("{stem}.{extension}")
+            };
+            assert_eq!(parts("T1", "https://x.org/a/B04.tif?sig=1", ""), "T1_B04.tif");
+            assert_eq!(parts("N123E456", "https://x.org/N123E456_dem.tif", ""), "N123E456_dem.tif");
+            assert_eq!(parts("1", "https://x.org/10m.tif", ""), "1_10m.tif");
+            assert_eq!(parts("../..", "https://x.org/..", "image/tiff; application=geotiff"), "asset.tif");
+            assert_eq!(parts("con", "https://x.org/con", ""), "_con.dat");
+            // One id and file name from two places (two collections) are two files.
+            assert_ne!(file_name("T1", "https://x.org/a/B04.tif", "").0, file_name("T1", "https://x.org/b/B04.tif", "").0);
+            // A long stem is cut, the id before it kept whole.
+            let stem = "s".repeat(300);
+            let (long, cut) = file_name("item-7", &format!("https://x.org/{stem}.tif"), "");
+            assert!(cut && long.starts_with("item-7_sss") && long.len() == MAX_NAME + 13, "{long}");
+            // The limit is in bytes, and falls between characters.
+            let (wide, cut) = file_name(&"é".repeat(200), "https://x.org/b.tif", "");
+            assert!(cut && wide.len() <= MAX_NAME + 13, "{wide}");
+            for (name, _) in [file_name("a\\b:c", "https://x.org/%2e%2e%5cq.tif", ""), file_name("", "", "")] {
                 assert!(!name.contains(['/', '\\', ':']), "{name}");
             }
         }

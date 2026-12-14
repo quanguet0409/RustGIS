@@ -17035,8 +17035,8 @@ fn stac_download_saves_each_items_asset() {
     let mark = s.notice_mark();
     let r = s.run("stac.download", &json!({"items": [url("a"), url("b")], "folder": dir})).unwrap();
     assert_eq!((r["downloaded"].as_u64(), r["reused"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0), Some(0)), "{r}");
-    assert_eq!(std::fs::read(dir.join("a.tif")).unwrap(), b"a");
-    assert_eq!(std::fs::read(dir.join("b.tif")).unwrap(), b"b");
+    let saved: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| std::fs::read(f.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(saved, [b"a".to_vec(), b"b".to_vec()], "{r}");
     assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
     // Again, with one that isn't there: the two are kept and not fetched, the third is named.
     asked.lock().unwrap().clear();
@@ -17048,9 +17048,16 @@ fn stac_download_saves_each_items_asset() {
     let left: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
     assert!(left.len() == 1 && left[0].text.contains("1 of 3"), "{notices:?}");
     // None got: an error, and no folder left behind.
-    let empty = dir.join("none");
+    let empty = dir.join("none").join("deeper");
     let why = s.run("stac.download", &json!({"items": [url("gone")], "folder": empty})).unwrap_err();
-    assert!(why.contains("nothing was downloaded") && !empty.exists(), "{why}");
+    assert!(why.contains("nothing was downloaded") && !dir.join("none").exists(), "{why}");
+    // A name too long for a file is cut, and said.
+    let long = "n".repeat(170);
+    let (base, _) = serve_stac_items(&[&long]);
+    let mark = s.notice_mark();
+    s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.loss() == Some(LossCode::ChangedCut)), "{notices:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -28391,6 +28398,7 @@ fn params_name_every_key_a_command_reads() {
         ("source.publish", "path"),
         ("share.analyzeGeoLens", "path"),
         ("share.publishGeoLens", "path"),
+        ("stac.download", "path"),
         ("sources.remove", "name"),
         ("sources.remove", "extra"),
     ];
