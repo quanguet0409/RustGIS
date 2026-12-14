@@ -267,21 +267,34 @@ fn to_plane_gc(c: Coord) -> geo::Coord<f64> {
 }
 
 /// If the lon/lat segment `(a, b)` bows in Web Mercator past [`BOW_TOLERANCE_M`] or crosses the
-/// Equator (inflection point) or `±MAX_LAT` (where the plane turns linear), returns its midpoint in
-/// lon/lat and in the plane.
+/// Equator (inflection point) or `±MAX_LAT` (where the plane turns linear), returns a split point
+/// in lon/lat and in the plane — splitting right on the crossing boundary so neither half still
+/// straddles it.
 fn edge_split(a: Coord, b: Coord, pa: geo::Coord<f64>, pb: geo::Coord<f64>) -> Option<(Coord, geo::Coord<f64>)> {
     // Horizontal and vertical lon/lat segments stay straight in Web Mercator, and within either
-    // polar cap (`> MAX_LAT` or `< -MAX_LAT`) the plane is linear in latitude.
-    let linear = a.x == b.x || a.y == b.y || (a.y > MAX_LAT && b.y > MAX_LAT) || (a.y < -MAX_LAT && b.y < -MAX_LAT);
+    // polar cap (`>= MAX_LAT` or `<= -MAX_LAT`) the plane is linear in latitude.
+    let linear = a.x == b.x || a.y == b.y || (a.y >= MAX_LAT && b.y >= MAX_LAT) || (a.y <= -MAX_LAT && b.y <= -MAX_LAT);
     if linear {
         return None;
     }
-    let mid = Coord::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let crosses_equator = a.y * b.y < 0.0;
+    let crosses_north_cap = (a.y > MAX_LAT && b.y < MAX_LAT) || (a.y < MAX_LAT && b.y > MAX_LAT);
+    let crosses_south_cap = (a.y > -MAX_LAT && b.y < -MAX_LAT) || (a.y < -MAX_LAT && b.y > -MAX_LAT);
+    let crosses_band = crosses_equator || crosses_north_cap || crosses_south_cap;
+    let mid = if crosses_equator {
+        let t = a.y / (a.y - b.y);
+        Coord::new(a.x + (b.x - a.x) * t, 0.0)
+    } else if crosses_north_cap || crosses_south_cap {
+        let lat = if crosses_north_cap { MAX_LAT } else { -MAX_LAT };
+        let t = (lat - a.y) / (b.y - a.y);
+        Coord::new(a.x + (b.x - a.x) * t, lat)
+    } else {
+        Coord::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    };
     let pm = to_plane_gc(mid);
     let (dx, dy) = (pb.x - pa.x, pb.y - pa.y);
     let len = dx.hypot(dy);
     let bow = if len > 0.0 { ((dx * (pm.y - pa.y) - dy * (pm.x - pa.x)) / len).abs() } else { 0.0 };
-    let crosses_band = a.y * b.y < 0.0 || (a.y.abs() <= MAX_LAT) != (b.y.abs() <= MAX_LAT);
     (bow > BOW_TOLERANCE_M || crosses_band).then_some((mid, pm))
 }
 
@@ -2414,6 +2427,34 @@ mod tests {
         assert!(full.complete && full.errors.is_empty());
         let capped = overlaps_with_budget(&budget_ds, &[0, 1], 2);
         assert!(!capped.complete && capped.errors.is_empty(), "exhausted split budget must mark incomplete");
+
+        // Diagonal edges crossing the Equator (asymmetric, so midpoint isn't 0°) and ±MAX_LAT split
+        // right at the boundary without hitting MAX_BOW_SPLITS, keeping checks complete.
+        let eq_south = vec![c(10.0, -0.3), c(10.0, -1.0), c(11.0, -1.0), c(11.0, 0.7), c(10.3, 0.0), c(10.0, -0.3)];
+        let eq_north = vec![c(10.0, -0.3), c(10.0, 1.0), c(11.0, 1.0), c(11.0, 0.7), c(10.0, -0.3)];
+        let mut eq_ds = Dataset::new("eq", GeometryType::Polygon, vec![]);
+        eq_ds.push(Some(Geometry::Polygon(vec![vec![eq_south]])), vec![]);
+        eq_ds.push(Some(Geometry::Polygon(vec![vec![eq_north.clone()]])), vec![]);
+        let eq_ov = overlaps(&eq_ds, &[0, 1]);
+        assert!(eq_ov.complete && eq_ov.errors.is_empty(), "Equator-crossing edge must finish completely: {eq_ov:?}");
+        let eq_gap = gaps(&eq_ds, &[0, 1]);
+        assert!(eq_gap.complete && eq_gap.errors.is_empty(), "Equator-crossing gap check must finish completely: {eq_gap:?}");
+
+        // A real 100 m bump across the same Equator-crossing diagonal must be reported with complete = true.
+        let eq_real_south = vec![c(10.0, -0.3), c(10.0, -1.0), c(11.0, -1.0), c(11.0, 0.7), c(10.3, 0.002), c(10.0, -0.3)];
+        let mut eq_real_ds = Dataset::new("eqr", GeometryType::Polygon, vec![]);
+        eq_real_ds.push(Some(Geometry::Polygon(vec![vec![eq_real_south]])), vec![]);
+        eq_real_ds.push(Some(Geometry::Polygon(vec![vec![eq_north]])), vec![]);
+        let eq_real_ov = overlaps(&eq_real_ds, &[0, 1]);
+        assert!(eq_real_ov.complete && eq_real_ov.errors.len() == 1, "real Equator-crossing overlap: {eq_real_ov:?}");
+
+        let cap_south = vec![c(10.0, 84.0), c(10.0, 83.0), c(11.0, 83.0), c(11.0, 86.0), c(10.5, 85.0), c(10.0, 84.0)];
+        let cap_north = vec![c(10.0, 84.0), c(10.0, 87.0), c(11.0, 87.0), c(11.0, 86.0), c(10.0, 84.0)];
+        let mut cap_ds = Dataset::new("cap", GeometryType::Polygon, vec![]);
+        cap_ds.push(Some(Geometry::Polygon(vec![vec![cap_south]])), vec![]);
+        cap_ds.push(Some(Geometry::Polygon(vec![vec![cap_north]])), vec![]);
+        let cap_ov = overlaps(&cap_ds, &[0, 1]);
+        assert!(cap_ov.complete && cap_ov.errors.is_empty(), "polar-cap-crossing edge: {cap_ov:?}");
     }
 
     #[test]
