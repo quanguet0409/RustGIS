@@ -258,8 +258,8 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
 /// [`overlaps`] and [`gaps`] split it: well under [`SLIVER_WIDTH_M`] so long or steep sloping edges
 /// with differing vertex densities stay within a sliver's width of one another (#4503).
 const BOW_TOLERANCE_M: f64 = 0.0002;
-const MAX_BOW_SPLITS: u8 = 16;
-const MAX_DENSIFY_COORDS: usize = 1_000_000;
+const MAX_BOW_SPLITS: u8 = 20;
+const MAX_DENSIFY_SPLITS: usize = 1_000_000;
 
 fn to_plane_gc(c: Coord) -> geo::Coord<f64> {
     let m = lonlat_to_plane(c);
@@ -285,14 +285,28 @@ fn edge_split(a: Coord, b: Coord, pa: geo::Coord<f64>, pb: geo::Coord<f64>) -> O
     (bow > BOW_TOLERANCE_M || crosses_band).then_some((mid, pm))
 }
 
-fn push_lonlat_edge(out: &mut Vec<geo::Coord<f64>>, a: Coord, b: Coord, pa: geo::Coord<f64>, pb: geo::Coord<f64>, depth: u8) {
-    if depth < MAX_BOW_SPLITS
-        && out.len() < MAX_DENSIFY_COORDS
-        && let Some((mid, pm)) = edge_split(a, b, pa, pb)
-    {
-        push_lonlat_edge(out, a, mid, pa, pm, depth + 1);
-        push_lonlat_edge(out, mid, b, pm, pb, depth + 1);
-        return;
+struct SplitBudget {
+    left: usize,
+    complete: bool,
+}
+
+fn push_lonlat_edge(
+    out: &mut Vec<geo::Coord<f64>>,
+    a: Coord,
+    b: Coord,
+    pa: geo::Coord<f64>,
+    pb: geo::Coord<f64>,
+    depth: u8,
+    budget: &mut SplitBudget,
+) {
+    if let Some((mid, pm)) = edge_split(a, b, pa, pb) {
+        if depth < MAX_BOW_SPLITS && budget.left > 0 {
+            budget.left -= 1;
+            push_lonlat_edge(out, a, mid, pa, pm, depth + 1, budget);
+            push_lonlat_edge(out, mid, b, pm, pb, depth + 1, budget);
+            return;
+        }
+        budget.complete = false;
     }
     out.push(pb);
 }
@@ -317,7 +331,7 @@ fn needs_densify(ds: &Dataset, row: usize) -> bool {
     polys.iter().flatten().any(|r| ring_needs_densify(r))
 }
 
-fn densified_ring(r: &[Coord]) -> geo::LineString<f64> {
+fn densified_ring(r: &[Coord], budget: &mut SplitBudget) -> geo::LineString<f64> {
     let Some(&first) = r.first() else { return geo::LineString::new(Vec::new()) };
     let mut pts = Vec::with_capacity(r.len());
     let mut prev = first;
@@ -325,31 +339,31 @@ fn densified_ring(r: &[Coord]) -> geo::LineString<f64> {
     pts.push(p_prev);
     for &c in &r[1..] {
         let pc = to_plane_gc(c);
-        push_lonlat_edge(&mut pts, prev, c, p_prev, pc, 0);
+        push_lonlat_edge(&mut pts, prev, c, p_prev, pc, 0, budget);
         prev = c;
         p_prev = pc;
     }
     if r.len() >= 3 && prev != first {
-        push_lonlat_edge(&mut pts, prev, first, p_prev, to_plane_gc(first), 0);
+        push_lonlat_edge(&mut pts, prev, first, p_prev, to_plane_gc(first), 0, budget);
     }
     geo::LineString::new(pts)
 }
 
-fn densified_multipolygon(ds: &Dataset, row: usize) -> Option<geo::MultiPolygon<f64>> {
+fn densified_multipolygon_budget(ds: &Dataset, row: usize, split_budget: usize) -> Option<(geo::MultiPolygon<f64>, bool)> {
     let Geometry::Polygon(polys) = ds.features.geometry(row)? else { return None };
-    Some(
-        geo::MultiPolygon::new(
-            polys
-                .iter()
-                .filter_map(|rings| {
-                    let mut it = rings.iter();
-                    let outer = densified_ring(it.next()?);
-                    Some(geo::Polygon::new(outer, it.map(|ring| densified_ring(ring)).collect()))
-                })
-                .collect(),
-        )
-        .orient(Direction::Default),
+    let mut budget = SplitBudget { left: split_budget, complete: true };
+    let mp = geo::MultiPolygon::new(
+        polys
+            .iter()
+            .filter_map(|rings| {
+                let mut it = rings.iter();
+                let outer = densified_ring(it.next()?, &mut budget);
+                Some(geo::Polygon::new(outer, it.map(|ring| densified_ring(ring, &mut budget)).collect()))
+            })
+            .collect(),
     )
+    .orient(Direction::Default);
+    Some((mp, budget.complete))
 }
 
 fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
@@ -390,33 +404,35 @@ fn sliver_width() -> f64 {
     own_length(SLIVER_WIDTH_M).unwrap_or(SLIVER_WIDTH_M)
 }
 
-/// Width threshold for `polys`: at least [`sliver_width`], raised to twice the overlay's rounding
-/// grid step (`grid_step`) when polygons span hundreds of kilometres so `i_overlay`'s `i32`
-/// grid rounding along shared edges doesn't exceed the sliver filter.
-fn sliver_width_for<'a>(polys: impl IntoIterator<Item = &'a geo::Polygon<f64>>) -> f64 {
-    use geo::CoordsIter;
-    let step = rustgis_data::overlay::grid_step(polys.into_iter().flat_map(|p| p.coords_iter()).map(|c| (c.x, c.y)));
-    sliver_width().max(step.map_or(0.0, |s| 2.0 * s))
-}
-
 fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
     a.min().x <= b.max().x && b.min().x <= a.max().x && a.min().y <= b.max().y && b.min().y <= a.max().y
 }
 
-/// Pairs of polygons that overlap (share area, not just an edge).
+/// Pairs of polygons that overlap (share area, not just an edge). Hairline bands narrower than
+/// [`sliver_width`] (1 mm) are stripped with [`rustgis_data::overlay::open`] before checking
+/// [`least_area`]; on extreme extents where `open` falls back to the unopened input, a sliver
+/// above 1 m² is kept conservatively.
 pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
+    overlaps_with_budget(ds, rows, MAX_DENSIFY_SPLITS)
+}
+
+fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checked {
+    use geo::CoordsIter;
     let (rows, skipped) = usable(ds, rows);
     let mut p = polygons(ds, &rows);
     // Sweep from west to east: only polygons whose boxes overlap in x are compared.
     p.sort_by(|a, b| a.2.min().x.total_cmp(&b.2.min().x));
     let mut out = Vec::new();
     let mut work = 0usize;
+    let mut complete = true;
+    let half_w = sliver_width() * 0.5;
     crate::control::begin(p.len());
     for (i, (ra, a, ba)) in p.iter().enumerate() {
         if crate::control::cancelled() {
             return Checked { skipped, ..Checked::partial(out) };
         }
         crate::control::reached(i);
+        let mut dense_a: Option<Option<(geo::MultiPolygon<f64>, bool)>> = None;
         for (rb, b, bb) in p.iter().skip(i + 1) {
             if bb.min().x > ba.max().x {
                 break;
@@ -430,25 +446,32 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
             }
             let inter = a.intersection(b);
             if inter.unsigned_area() > least_area() {
-                // Re-intersect only this pair with densified lon/lat edges when an edge bows in
-                // Web Mercator, so differing vertex densities along a shared edge cannot produce
-                // a wide spurious overlap band.
-                let (inter, width) = if plane() == Plane::Analysis && (needs_densify(ds, *ra) || needs_densify(ds, *rb)) {
-                    match (densified_multipolygon(ds, *ra), densified_multipolygon(ds, *rb)) {
-                        (Some(da), Some(db)) => {
-                            let w = sliver_width_for(da.0.iter().chain(&db.0));
-                            (da.intersection(&db), w)
+                // Re-intersect on an `i64` grid (with densified lon/lat edges in the analysis plane
+                // when either polygon bows) if `i32` rounding or Web Mercator curvature could create
+                // a >1 mm spurious band.
+                let coarse =
+                    rustgis_data::overlay::grid_step(a.0.iter().chain(&b.0).flat_map(|poly| poly.coords_iter()).map(|c| (c.x, c.y)))
+                        .is_some_and(|s| s > half_w);
+                let inter = if plane() == Plane::Analysis && (coarse || needs_densify(ds, *ra) || needs_densify(ds, *rb)) {
+                    let da = dense_a.get_or_insert_with(|| densified_multipolygon_budget(ds, *ra, split_budget));
+                    match (da.as_ref(), densified_multipolygon_budget(ds, *rb, split_budget)) {
+                        (Some((da, true)), Some((db, true))) => rustgis_data::overlay::intersection_fine(da, &db),
+                        _ => {
+                            // Do not produce a definitive overlap from partially densified edges.
+                            complete = false;
+                            continue;
                         }
-                        _ => (inter, sliver_width_for(a.0.iter().chain(&b.0))),
                     }
+                } else if coarse {
+                    rustgis_data::overlay::intersection_fine(a, b)
                 } else {
-                    (inter, sliver_width_for(a.0.iter().chain(&b.0)))
+                    inter
                 };
                 if inter.unsigned_area() > least_area() {
                     // Shared edges leave slivers of floating-point area, and sloping
                     // longitude/latitude edges curve in the analysis plane: strip bands thinner
                     // than a sliver before checking against 1 m² and placing the error marker.
-                    let real = rustgis_data::overlay::open(&inter, width * 0.5);
+                    let real = rustgis_data::overlay::open(&inter, half_w);
                     if real.unsigned_area() > least_area() {
                         out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
                         if out.len() >= MAX_ERRORS {
@@ -459,60 +482,132 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
             }
         }
     }
-    Checked { skipped, ..Checked::done(out) }
+    Checked { errors: out, complete, skipped }
+}
+
+type HoleKey = ([u64; 4], usize, Option<(u64, u64)>, Option<(u64, u64)>);
+
+fn hole_key(hp: &geo::Polygon<f64>, bb: &geo::Rect<f64>) -> HoleKey {
+    let ring = &hp.exterior().0;
+    (
+        [bb.min().x.to_bits(), bb.min().y.to_bits(), bb.max().x.to_bits(), bb.max().y.to_bits()],
+        ring.len(),
+        ring.first().map(|c| (c.x.to_bits(), c.y.to_bits())),
+        ring.get(ring.len() / 2).map(|c| (c.x.to_bits(), c.y.to_bits())),
+    )
 }
 
 /// Holes in the union of a layer's polygons that no polygon covers (the outer boundary isn't a
 /// gap). The union of every polygon is one step: it looks at no Cancel and counts no progress
 /// until it is done; the holes after it are checked a polygon at a time (re-checking a candidate
-/// hole locally with densified lon/lat edges when any bordering polygon bows in Web Mercator).
+/// hole locally on an `i64` grid with densified lon/lat edges when bordering polygons bow or the
+/// global `i32` grid step exceeds half [`sliver_width`], without an internal Cancel check). On
+/// extreme extents where [`rustgis_data::overlay::open`] falls back, a sliver above 1 m² is kept
+/// conservatively.
 pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
+    use geo::CoordsIter;
     let (rows, skipped) = usable(ds, rows);
-    let p = polygons(ds, &rows);
-    let all: Vec<geo::Polygon<f64>> = p.iter().flat_map(|(_, m, _)| m.0.iter().cloned()).collect();
-    let global_width = sliver_width_for(all.iter());
-    let u = rustgis_data::overlay::union_all(all.iter());
+    let mut p = polygons(ds, &rows);
+    p.sort_by(|a, b| a.2.min().x.total_cmp(&b.2.min().x));
+    let parts = || p.iter().flat_map(|(_, m, _)| m.0.iter());
+    let half_w = sliver_width() * 0.5;
+    let global_coarse =
+        rustgis_data::overlay::grid_step(parts().flat_map(|poly| poly.coords_iter()).map(|c| (c.x, c.y))).is_some_and(|s| s > half_w);
+    let u = rustgis_data::overlay::union_all(parts());
     let mut out = Vec::new();
+    let mut complete = true;
+    // Reuse the fine local union across holes sharing the same bordering rows (e.g. many holes
+    // inside one bowed polygon), indexing its holes by `min.x` so only nearby holes are tested.
+    let mut last_local: Option<(Vec<usize>, Vec<(geo::Polygon<f64>, geo::Rect<f64>, HoleKey)>, bool)> = None;
+    let mut seen_holes: std::collections::HashSet<HoleKey> = std::collections::HashSet::new();
     for poly in &u.0 {
         for hole in poly.interiors() {
             if crate::control::cancelled() {
                 return Checked { skipped, ..Checked::partial(out) };
             }
             let hole_poly = geo::Polygon::new(hole.clone(), vec![]);
-            if hole_poly.unsigned_area() > least_area() {
-                let mp = geo::MultiPolygon::new(vec![hole_poly.clone()]);
-                let mut real = rustgis_data::overlay::open(&mp, global_width * 0.5);
-                if real.unsigned_area() > least_area()
-                    && plane() == Plane::Analysis
-                    && let Some(hb) = hole.bounding_rect()
-                {
-                    let local_rows: Vec<usize> = p.iter().filter(|(_, _, bb)| rects_touch(bb, &hb)).map(|(r, _, _)| *r).collect();
-                    if local_rows.iter().any(|&r| needs_densify(ds, r)) {
-                        let local_polys: Vec<geo::Polygon<f64>> =
-                            local_rows.iter().filter_map(|&r| densified_multipolygon(ds, r)).flat_map(|m| m.0).collect();
-                        let local_width = sliver_width_for(local_polys.iter());
-                        let local_u = rustgis_data::overlay::union_all(local_polys.iter());
-                        let local_holes: Vec<geo::Polygon<f64>> = local_u
+            if hole_poly.unsigned_area() <= least_area() {
+                continue;
+            }
+            let mp = geo::MultiPolygon::new(vec![hole_poly.clone()]);
+            let real = rustgis_data::overlay::open(&mp, half_w);
+            if real.unsigned_area() <= least_area() {
+                continue;
+            }
+            if (plane() == Plane::Analysis || global_coarse)
+                && let Some(hb) = hole.bounding_rect()
+            {
+                let end = p.partition_point(|(_, _, bb)| bb.min().x <= hb.max().x);
+                let local: Vec<usize> = p[..end].iter().filter(|(_, _, bb)| rects_touch(bb, &hb)).map(|(r, _, _)| *r).collect();
+                let need_recheck = global_coarse || (plane() == Plane::Analysis && local.iter().any(|&r| needs_densify(ds, r)));
+                if need_recheck {
+                    let cached = matches!(last_local.as_ref(), Some((prev, _, _)) if *prev == local);
+                    if !cached {
+                        let mut local_ok = true;
+                        let local_u = if plane() == Plane::Analysis {
+                            let mut local_polys = Vec::new();
+                            for &r in &local {
+                                match densified_multipolygon_budget(ds, r, MAX_DENSIFY_SPLITS) {
+                                    Some((m, ok)) => {
+                                        if !ok {
+                                            local_ok = false;
+                                        }
+                                        local_polys.extend(m.0);
+                                    }
+                                    None => local_ok = false,
+                                }
+                            }
+                            rustgis_data::overlay::union_all_fine(local_polys.iter())
+                        } else {
+                            let local_polys = p[..end].iter().filter(|(_, _, bb)| rects_touch(bb, &hb)).flat_map(|(_, m, _)| m.0.iter());
+                            rustgis_data::overlay::union_all_fine(local_polys)
+                        };
+                        let mut indexed: Vec<(geo::Polygon<f64>, geo::Rect<f64>, HoleKey)> = local_u
                             .0
                             .iter()
                             .flat_map(|lp| lp.interiors())
-                            .map(|h| geo::Polygon::new(h.clone(), vec![]))
-                            .filter(|hp| hp.intersects(&hole_poly))
+                            .filter_map(|h| {
+                                let hp = geo::Polygon::new(h.clone(), vec![]);
+                                let bb = hp.bounding_rect()?;
+                                let key = hole_key(&hp, &bb);
+                                Some((hp, bb, key))
+                            })
                             .collect();
-                        let local_real = rustgis_data::overlay::open(&geo::MultiPolygon::new(local_holes), local_width * 0.5);
-                        real = local_real.intersection(&mp);
+                        indexed.sort_by(|a, b| a.1.min().x.total_cmp(&b.1.min().x));
+                        last_local = Some((local, indexed, local_ok));
                     }
-                }
-                if real.unsigned_area() > least_area() {
-                    out.push(TopologyError { rows: Vec::new(), at: centre(&real) });
-                    if out.len() >= MAX_ERRORS {
-                        return Checked { skipped, ..Checked::partial(out) };
+                    if let Some((_, local_holes, local_ok)) = last_local.as_ref() {
+                        if !*local_ok {
+                            complete = false;
+                            continue;
+                        }
+                        for (hp, hp_bb, key) in local_holes {
+                            if hp_bb.min().x > hb.max().x {
+                                break;
+                            }
+                            if !rects_touch(hp_bb, &hb) || seen_holes.contains(key) || !hp.intersects(&hole_poly) {
+                                continue;
+                            }
+                            seen_holes.insert(*key);
+                            let local_real = rustgis_data::overlay::open(&geo::MultiPolygon::new(vec![hp.clone()]), half_w);
+                            if local_real.unsigned_area() > least_area() {
+                                out.push(TopologyError { rows: Vec::new(), at: centre(&local_real) });
+                                if out.len() >= MAX_ERRORS {
+                                    return Checked { skipped, ..Checked::partial(out) };
+                                }
+                            }
+                        }
                     }
+                    continue;
                 }
+            }
+            out.push(TopologyError { rows: Vec::new(), at: centre(&real) });
+            if out.len() >= MAX_ERRORS {
+                return Checked { skipped, ..Checked::partial(out) };
             }
         }
     }
-    Checked { skipped, ..Checked::done(out) }
+    Checked { errors: out, complete, skipped }
 }
 
 fn segments_cross(a: (Coord, Coord), b: (Coord, Coord)) -> Option<Coord> {
@@ -2119,8 +2214,9 @@ mod tests {
         let steep_gap = pair(46.80, 46.80 + 0.058, true, 0.0);
         assert!(overlaps(&steep_gap, &[0, 1]).errors.is_empty());
         assert!(gaps(&steep_gap, &[0, 1]).errors.is_empty(), "45 deg swapped sloping edge gap");
-        // A 10° latitude-span edge (~1,100 km) also densifies within 0.2 mm (past MAX_BOW_SPLITS=12,
-        // up to 16) so neither overlaps nor gaps reports a false band.
+        // A 10° latitude-span edge (~1,100 km) also densifies within 0.2 mm (up to
+        // MAX_BOW_SPLITS = 20) and uses fine i64 overlay so neither overlaps nor gaps reports a
+        // false band.
         let long_overlap = pair(40.0, 50.0, false, 0.0);
         assert!(overlaps(&long_overlap, &[0, 1]).errors.is_empty(), "10 deg sloping edge overlap");
         assert!(gaps(&long_overlap, &[0, 1]).errors.is_empty(), "10 deg sloping edge gap");
@@ -2231,6 +2327,81 @@ mod tests {
         real.push(Some(square(0.0, 0.0, 10.0)), vec![]);
         real.push(Some(square(6.0, 6.0, 10.0)), vec![]);
         assert_eq!(overlaps(&real, &[0, 1]).errors.len(), 1);
+    }
+
+    #[test]
+    fn world_scale_layer_keeps_1mm_threshold_for_real_narrow_gaps_and_overlaps() {
+        // A distant polygon in South America stretches the layer extent to world scale (where
+        // `i32` `grid_step` is centimetres), yet a 3 cm × 1 km (30 m²) real overlap or gap in
+        // Europe is still caught because `sliver_width()` stays 1 mm and re-checks use `i64`.
+        let c = Coord::new;
+        let dx = 1_000.0 / 76_000.0; // ~1 km east-west at 46.8°N
+        let dy_gap = 0.03 / 111_320.0; // ~3 cm north-south
+        let south_america =
+            Geometry::Polygon(vec![vec![vec![c(-60.0, -20.0), c(-59.0, -20.0), c(-59.0, -19.0), c(-60.0, -19.0), c(-60.0, -20.0)]]]);
+        // Two polygons in Europe touching along x = 10..10+dx except for a 3 cm gap in the middle.
+        let x0 = 10.0;
+        let x1 = x0 + dx;
+        let (y0, ym, y1) = (46.8, 46.81, 46.82);
+        let leg = dx * 0.05;
+        let north = Geometry::Polygon(vec![vec![vec![
+            c(x0, ym),
+            c(x0 + leg, ym),
+            c(x0 + leg, ym + dy_gap),
+            c(x1 - leg, ym + dy_gap),
+            c(x1 - leg, ym),
+            c(x1, ym),
+            c(x1, y1),
+            c(x0, y1),
+            c(x0, ym),
+        ]]]);
+        let south = Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, ym), c(x0, ym), c(x0, y0)]]]);
+        let mut ds_gap = Dataset::new("g", GeometryType::Polygon, vec![]);
+        ds_gap.push(Some(south_america.clone()), vec![]);
+        ds_gap.push(Some(north), vec![]);
+        ds_gap.push(Some(south), vec![]);
+        assert_eq!(gaps(&ds_gap, &[0, 1, 2]).errors.len(), 1, "3 cm × 900 m gap in world-scale layer");
+        // And a 3 cm × 1 km real overlap in the same world-scale layer is reported too.
+        let north_ov =
+            Geometry::Polygon(vec![vec![vec![c(x0, ym - dy_gap), c(x1, ym - dy_gap), c(x1, y1), c(x0, y1), c(x0, ym - dy_gap)]]]);
+        let south_ov = Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, ym), c(x0, ym), c(x0, y0)]]]);
+        let mut ds_ov = Dataset::new("o", GeometryType::Polygon, vec![]);
+        ds_ov.push(Some(south_america), vec![]);
+        ds_ov.push(Some(north_ov), vec![]);
+        ds_ov.push(Some(south_ov), vec![]);
+        assert_eq!(overlaps(&ds_ov, &[0, 1, 2]).errors.len(), 1, "3 cm × 1 km overlap in world-scale layer");
+    }
+
+    #[test]
+    fn narrow_curved_gap_along_sloping_edge_is_reported_and_split_budget_marks_incomplete() {
+        // A ~8 mm curved interior gap along (10, 46)-(11, 47) whose midpoint bows ~372 m south of
+        // the straight projected chord: measuring the matched densified hole (not its
+        // intersection with the chord) still reports the ~900 m² gap.
+        let c = Coord::new;
+        let eps = 5e-8;
+        let outer = vec![c(9.0, 45.0), c(12.0, 45.0), c(12.0, 48.0), c(9.0, 48.0), c(9.0, 45.0)];
+        let narrow_hole = vec![c(10.0, 46.0), c(10.0, 46.0 + eps), c(11.0, 47.0 + eps), c(11.0, 47.0), c(10.0, 46.0)];
+        let mut gap_ds = Dataset::new("g", GeometryType::Polygon, vec![]);
+        gap_ds.push(Some(Geometry::Polygon(vec![vec![outer, narrow_hole]])), vec![]);
+        let gap_res = gaps(&gap_ds, &[0]);
+        assert!(gap_res.complete);
+        assert_eq!(gap_res.errors.len(), 1, "narrow curved gap must not vanish when bowed past its chord");
+
+        // Collinear vertices on another edge do not consume the sloping split budget, while
+        // exhausting the split budget flags the check incomplete instead of emitting a false hit.
+        let north = vec![c(10.0, 46.0), c(10.0, 47.5), c(11.0, 47.5), c(11.0, 47.0), c(10.5, 46.5), c(10.0, 46.0)];
+        let mut south = vec![c(10.0, 46.0)];
+        for i in 1..2000 {
+            south.push(c(10.0 + f64::from(i) / 2000.0, 45.5));
+        }
+        south.extend([c(11.0, 45.5), c(11.0, 47.0), c(10.0, 46.0)]);
+        let mut budget_ds = Dataset::new("b", GeometryType::Polygon, vec![]);
+        budget_ds.push(Some(Geometry::Polygon(vec![vec![north]])), vec![]);
+        budget_ds.push(Some(Geometry::Polygon(vec![vec![south]])), vec![]);
+        let full = overlaps(&budget_ds, &[0, 1]);
+        assert!(full.complete && full.errors.is_empty());
+        let capped = overlaps_with_budget(&budget_ds, &[0, 1], 2);
+        assert!(!capped.complete && capped.errors.is_empty(), "exhausted split budget must mark incomplete");
     }
 
     #[test]

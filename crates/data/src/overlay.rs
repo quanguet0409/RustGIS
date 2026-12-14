@@ -139,11 +139,7 @@ fn multipolygon(shapes: Vec<Vec<Vec<Point>>>, near: Near) -> MultiPolygon<f64> {
     MultiPolygon::new(shapes.into_iter().map(polygon).collect())
 }
 
-/// The step of the grid the points are rounded to: half the larger side of their extent, `h`, is
-/// about 2^29 steps (2^(29 - round(log2 h)) steps a unit of the coordinates). `None` when there is no
-/// such grid: an extent that is empty, not finite, or so large or so small that the scale or the step
-/// isn't a finite number.
-pub fn grid_step(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+fn grid_step_bits(pts: impl Iterator<Item = (f64, f64)>, bits: f64) -> Option<f64> {
     let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (x, y) in pts {
         if !(x.is_finite() && y.is_finite()) {
@@ -155,9 +151,17 @@ pub fn grid_step(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
     if !(half.is_finite() && half > 0.0) {
         return None;
     }
-    let e = 29.0 - half.log2().round();
+    let e = bits - half.log2().round();
     let (scale, step) = (e.exp2(), (-e).exp2());
     (scale.is_normal() && step.is_normal()).then_some(step)
+}
+
+/// The step of the grid the points are rounded to: half the larger side of their extent, `h`, is
+/// about 2^29 steps (2^(29 - round(log2 h)) steps a unit of the coordinates). `None` when there is no
+/// such grid: an extent that is empty, not finite, or so large or so small that the scale or the step
+/// isn't a finite number.
+pub fn grid_step(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+    grid_step_bits(pts, 29.0)
 }
 
 /// The grid for `pts`, at [`grid_step`]'s step: coordinates up to 2^29.5 steps from its middle, within
@@ -169,18 +173,47 @@ fn adapter<'a>(pts: impl Iterator<Item = &'a Point> + Clone) -> Adapter {
         .unwrap_or_else(|| Adapter::with_iter_conservative(pts))
 }
 
-/// Runs `rule` on paths of finite coordinates.
-fn overlay(mut subject: Vec<Vec<Point>>, mut clip: Vec<Vec<Point>>, rule: OverlayRule, fill: FillRule) -> MultiPolygon<f64> {
+/// Runs `rule` on paths of finite coordinates, using `i64` (2^59 steps across the extent) when
+/// `fine` is true and the extent fits the `i64` coordinate budget, otherwise `i32`.
+fn overlay_with(
+    mut subject: Vec<Vec<Point>>,
+    mut clip: Vec<Vec<Point>>,
+    rule: OverlayRule,
+    fill: FillRule,
+    fine: bool,
+) -> MultiPolygon<f64> {
     let near = Near::of(points(&subject, &clip).copied());
     near.bring(&mut subject);
     near.bring(&mut clip);
-    let grid = adapter(points(&subject, &clip));
     let room = count(&subject).saturating_add(count(&clip));
+    if fine
+        && let Some(grid) = grid_step_bits(points(&subject, &clip).map(|&[x, y]| (x, y)), 59.0).and_then(|step| {
+            FloatPointAdapter::<Point, i64>::try_with_iter_and_scale_and_coordinate_bits(points(&subject, &clip), step.recip(), 60).ok()
+        })
+    {
+        let shapes = FloatOverlay::new_custom(grid, OverlayOptions::<f64, i64>::ogc(), Default::default(), room)
+            .unsafe_add_source(&subject, ShapeType::Subject)
+            .unsafe_add_source(&clip, ShapeType::Clip)
+            .overlay(rule, fill);
+        return multipolygon(shapes, near);
+    }
+    let grid = adapter(points(&subject, &clip));
     let shapes = FloatOverlay::new_custom(grid, OverlayOptions::<f64, i32>::ogc(), Default::default(), room)
         .unsafe_add_source(&subject, ShapeType::Subject)
         .unsafe_add_source(&clip, ShapeType::Clip)
         .overlay(rule, fill);
     multipolygon(shapes, near)
+}
+
+/// Runs `rule` on paths of finite coordinates.
+fn overlay(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, rule: OverlayRule, fill: FillRule) -> MultiPolygon<f64> {
+    overlay_with(subject, clip, rule, fill, false)
+}
+
+/// Intersection of `a` and `b` on an `i64` grid (`2^59` steps across the extent), avoiding `i32`
+/// grid-rounding slivers across continent-scale polygons.
+pub fn intersection_fine(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
+    overlay_with(paths(&a.0), paths(&b.0), OverlayRule::Intersect, FillRule::EvenOdd, true)
 }
 
 /// Polygons the overlay operations take: one, or several.
@@ -355,19 +388,37 @@ where
     P: IntoIterator<Item = &'a Polygon<f64>>,
     P::IntoIter: Clone,
 {
+    union_all_with(polys, false)
+}
+
+/// [`union_all`] on an `i64` grid (`2^59` steps across the extent), avoiding `i32` grid-rounding
+/// pinholes across large polygons.
+pub fn union_all_fine<'a, P>(polys: P) -> MultiPolygon<f64>
+where
+    P: IntoIterator<Item = &'a Polygon<f64>>,
+    P::IntoIter: Clone,
+{
+    union_all_with(polys, true)
+}
+
+fn union_all_with<'a, P>(polys: P, fine: bool) -> MultiPolygon<f64>
+where
+    P: IntoIterator<Item = &'a Polygon<f64>>,
+    P::IntoIter: Clone,
+{
     let polys = polys.into_iter().filter(|p| finite(p));
     // Brought near first, so that orienting and measuring a ring are the same at any size.
     let all = || polys.clone().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors())).flat_map(|r| &r.0);
     if all().all(|c| ordinary(c.x) && ordinary(c.y)) {
-        return union_near(polys);
+        return union_near(polys, fine);
     }
     let near = Near::of(all().map(|c| [c.x, c.y]));
     // A stray tiny coordinate among ordinary ones needs nothing, and no copy.
     if near == Near::AS_IS {
-        return union_near(polys);
+        return union_near(polys, fine);
     }
     let moved: Vec<Polygon<f64>> = polys.map(|p| p.map_coords(|c| near.to([c.x, c.y]).into())).collect();
-    union_near(moved.iter()).map_coords(|c| near.back([c.x, c.y]).into())
+    union_near(moved.iter(), fine).map_coords(|c| near.back([c.x, c.y]).into())
 }
 
 /// Whether a coordinate is of a size the engine takes as it is.
@@ -376,7 +427,7 @@ fn ordinary(v: f64) -> bool {
 }
 
 /// [`union_all`] of polygons within range.
-fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone) -> MultiPolygon<f64> {
+fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone, fine: bool) -> MultiPolygon<f64> {
     let mut holed = false;
     let mut on = Grid::of(polys.clone().inspect(|p| holed |= !p.interiors().is_empty()).flat_map(|p| &p.exterior().0).map(|c| [c.x, c.y]));
     let mut subject = rings(polys.clone(), &on);
@@ -392,7 +443,7 @@ fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone) -> Mult
     }
     // Exteriors run counterclockwise and holes clockwise, by area, except rings of zero area. The
     // fill is positive whichever ring comes first.
-    overlay(subject, Vec::new(), OverlayRule::Subject, FillRule::Positive)
+    overlay_with(subject, Vec::new(), OverlayRule::Subject, FillRule::Positive, fine)
 }
 
 /// The grid of points, and its step.

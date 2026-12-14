@@ -257,11 +257,11 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   unit, an overlap or gap counts from a square metre and a millimetre across, and a covering
   layer is converted into it, with a notice when its long edges, taken straight there, run more
   than a metre from where a check in longitude/latitude takes them. A rule whose covering layer
-  that system can't hold is checked in longitude/latitude instead, and says so. A layer in Web Mercator, another
-  world projection or a geographic system is checked in longitude/latitude, its dangle tolerance
-  on the ground; there, a feature with a place that can't be given in longitude/latitude (one
-  far past where its layer's own system reaches) is left out of the check, and a notice names
-  the rules and counts them. An error at a place that can't be given in longitude/latitude is
+  that system can't hold is checked in longitude/latitude instead, and says so. A layer in Web
+  Mercator, another world projection or a geographic system is checked in longitude/latitude, its
+  dangle tolerance on the ground; there, a feature with a place that can't be given in
+  longitude/latitude (one far past where its layer's own system reaches) is left out of the check,
+  and a notice names the rules and counts them. An error at a place that can't be given in
   listed with its features but has no place for the Error Inspector to zoom to (in
   `topology.validate`'s answer, `located` is false and `lon` and `lat` are null), and a notice
   counts them. A rule that left a feature out is said to be checked incompletely, since its
