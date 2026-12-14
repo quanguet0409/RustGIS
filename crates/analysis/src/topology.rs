@@ -283,6 +283,23 @@ fn least_area() -> f64 {
     own_unit_m().map_or(1.0, |u| 1.0 / (u * u))
 }
 
+/// The least width an overlap or gap part must clear in the plane's units (1 mm, in a projected
+/// system's own unit there): shared edges that curve slightly in Web Mercator leave slivers thinner
+/// than this whose area still reaches a square metre (#4503).
+const SLIVER_WIDTH_M: f64 = 0.001;
+
+fn sliver_width() -> f64 {
+    own_length(SLIVER_WIDTH_M).unwrap_or(SLIVER_WIDTH_M)
+}
+
+/// Whether `p` is wider than a hairline sliver: its area exceeds half its perimeter times
+/// [`sliver_width`].
+fn not_sliver(p: &geo::Polygon<f64>) -> bool {
+    use geo::{Euclidean, Length};
+    let perim: f64 = std::iter::once(p.exterior()).chain(p.interiors()).map(|r| Euclidean.length(r)).sum();
+    p.unsigned_area() > (perim * 0.5) * sliver_width()
+}
+
 fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
     a.min().x <= b.max().x && b.min().x <= a.max().x && a.min().y <= b.max().y && b.min().y <= a.max().y
 }
@@ -313,9 +330,12 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
                 continue;
             }
             let inter = a.intersection(b);
-            // Shared edges leave slivers of floating-point area; a square metre is a real overlap.
-            if inter.unsigned_area() > least_area() {
-                out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&inter) });
+            // Shared edges leave slivers of floating-point area, and sloping longitude/latitude
+            // edges curve in the analysis plane: keep only parts wider than a sliver whose area
+            // reaches a square metre.
+            let real = geo::MultiPolygon::new(inter.0.into_iter().filter(not_sliver).collect());
+            if real.unsigned_area() > least_area() {
+                out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
                 if out.len() >= MAX_ERRORS {
                     return Checked { skipped, ..Checked::partial(out) };
                 }
@@ -335,8 +355,9 @@ pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
     let mut out = Vec::new();
     for poly in &u.0 {
         for hole in poly.interiors() {
-            let mp = geo::MultiPolygon::new(vec![geo::Polygon::new(hole.clone(), vec![])]);
-            if mp.unsigned_area() > least_area() {
+            let hole_poly = geo::Polygon::new(hole.clone(), vec![]);
+            if not_sliver(&hole_poly) && hole_poly.unsigned_area() > least_area() {
+                let mp = geo::MultiPolygon::new(vec![hole_poly]);
                 out.push(TopologyError { rows: Vec::new(), at: centre(&mp) });
                 if out.len() >= MAX_ERRORS {
                     return Checked { skipped, ..Checked::partial(out) };
@@ -1900,6 +1921,123 @@ mod tests {
         let m = merge(&[square(0.0, 0.0, 1.0), square(0.5, 0.0, 1.0)]);
         assert!(matches!(&m, Ok((Geometry::Polygon(p), 0)) if p.len() == 1), "{m:?}");
         assert_eq!(explode(&Geometry::MultiPoint(vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)])).len(), 2);
+    }
+
+    #[test]
+    fn sloping_shared_edge_in_lonlat_is_not_an_overlap_or_gap_sliver() {
+        // Two polygons sharing a 9 km sloping edge in longitude/latitude: one has only the two
+        // endpoints, the other has 11 collinear vertices along it. Web Mercator curves the edge
+        // by ~0.3 mm, making a >1 m² sliver in the analysis plane (#4503).
+        let (x1, x2) = (10.00, 10.12);
+        let pair = |y1: f64, y2: f64, swap_dense: bool, mid_dy: f64| {
+            let on = |x: f64| y1 + (y2 - y1) * (x - x1) / (x2 - x1);
+            let mut mid: Vec<Coord> = (1..12)
+                .map(|k| {
+                    let x = x1 + (x2 - x1) * f64::from(k) / 12.0;
+                    Coord::new(x, on(x) + if k == 6 { mid_dy } else { 0.0 })
+                })
+                .collect();
+            let mut north = vec![Coord::new(x2, y2), Coord::new(x2, 46.81), Coord::new(x1, 46.81), Coord::new(x1, y1)];
+            let mut south = vec![Coord::new(x1, y1), Coord::new(x1, 46.79), Coord::new(x2, 46.79), Coord::new(x2, y2)];
+            if swap_dense {
+                mid.reverse();
+                south.extend(mid);
+                south.push(Coord::new(x1, y1));
+                north.push(Coord::new(x2, y2));
+            } else {
+                north.extend(mid);
+                north.push(Coord::new(x2, y2));
+                south.push(Coord::new(x1, y1));
+            }
+            let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![north]])), vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![south]])), vec![]);
+            ds
+        };
+        let sloping = pair(46.8006, 46.7997, false, 0.0);
+        assert!(overlaps(&sloping, &[0, 1]).errors.is_empty(), "sliver along sloping shared edge");
+        assert!(gaps(&sloping, &[0, 1]).errors.is_empty());
+        // Swapping which polygon holds the intermediate vertices flips the sliver from an overlap
+        // to an interior gap between the two polygons.
+        let swapped = pair(46.8006, 46.7997, true, 0.0);
+        assert!(overlaps(&swapped, &[0, 1]).errors.is_empty());
+        assert!(gaps(&swapped, &[0, 1]).errors.is_empty(), "sliver gap along sloping shared edge");
+        let level = pair(46.8, 46.8, false, 0.0);
+        assert!(overlaps(&level, &[0, 1]).errors.is_empty());
+        // Moving the middle vertex 1 m south creates a real overlap.
+        let real_overlap = pair(46.8006, 46.7997, false, -1.0 / 111_320.0);
+        assert_eq!(overlaps(&real_overlap, &[0, 1]).errors.len(), 1);
+        // Moving the middle vertex 1 m north creates a real gap between them.
+        let real_gap = pair(46.8006, 46.7997, false, 1.0 / 111_320.0);
+        assert_eq!(gaps(&real_gap, &[0, 1]).errors.len(), 1);
+    }
+
+    #[test]
+    fn mixed_sliver_and_real_overlap_reports_at_the_real_part_only() {
+        // Two polygons share the 9 km sloping edge (a 2.7 m² sliver) and also overlap at a small
+        // real notch (or don't, when the notch is under 1 m²).
+        let (x1, x2) = (10.00, 10.12);
+        let (y1, y2) = (46.8006, 46.7997);
+        let on = |x: f64| y1 + (y2 - y1) * (x - x1) / (x2 - x1);
+        let mid: Vec<Coord> =
+            (1..12).map(|k| Coord::new(x1 + (x2 - x1) * f64::from(k) / 12.0, on(x1 + (x2 - x1) * f64::from(k) / 12.0))).collect();
+        let make = |notch_deg: f64| {
+            let mut north = vec![Coord::new(x2, y2), Coord::new(x2, 46.81), Coord::new(x1, 46.81), Coord::new(x1, y1)];
+            north.extend(mid.iter().copied());
+            north.push(Coord::new(x2, y2));
+            // Add a second part to north inside south at y = 46.795.
+            let patch = vec![
+                Coord::new(10.01, 46.795),
+                Coord::new(10.01 + notch_deg, 46.795),
+                Coord::new(10.01 + notch_deg, 46.795 + notch_deg),
+                Coord::new(10.01, 46.795 + notch_deg),
+                Coord::new(10.01, 46.795),
+            ];
+            let south = vec![Coord::new(x1, y1), Coord::new(x1, 46.79), Coord::new(x2, 46.79), Coord::new(x2, y2), Coord::new(x1, y1)];
+            let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![north], vec![patch]])), vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![south]])), vec![]);
+            ds
+        };
+        // A 0.5 m square (~0.25 m²) plus the 2.7 m² sliver stays under 1 m² once the sliver is dropped.
+        let sub_sqm = make(0.5 / 76_000.0);
+        assert!(overlaps(&sub_sqm, &[0, 1]).errors.is_empty());
+        // A 3 m square (~9 m²) reports once, located at the real overlap near lat 46.795, not the sliver.
+        let real = make(3.0 / 76_000.0);
+        let errs = overlaps(&real, &[0, 1]).errors;
+        assert_eq!(errs.len(), 1);
+        assert!((errs[0].at.y - 46.795).abs() < 1e-3, "expected real overlap at 46.795, got {:?}", errs[0].at);
+    }
+
+    #[test]
+    fn sliver_width_scales_with_projected_system_unit() {
+        use crate::convert::{EAST_NORTH, RunPlane, install};
+        let _feet = install(RunPlane { plane: Plane::Own, unit_m: 0.3048, axes: EAST_NORTH });
+        let c = Coord::new;
+        // Two polygons in feet sharing a 30,000 ft edge with a 0.5 mm (0.00164 ft) overlap:
+        // area ≈ 49.2 ft² > least_area (10.76 ft²), but thinner than 1 mm (0.00328 ft).
+        let thin_ft = 0.0005 / 0.3048;
+        let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+        ds.push(
+            Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(30_000.0, 0.0), c(30_000.0, 100.0), c(0.0, 100.0), c(0.0, 0.0)]]])),
+            vec![],
+        );
+        ds.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                c(0.0, -100.0),
+                c(30_000.0, -100.0),
+                c(30_000.0, thin_ft),
+                c(0.0, thin_ft),
+                c(0.0, -100.0),
+            ]]])),
+            vec![],
+        );
+        assert!(overlaps(&ds, &[0, 1]).errors.is_empty());
+        // A 4 ft × 4 ft real overlap (16 ft² > 10.76 ft²) is still reported.
+        let mut real = Dataset::new("p", GeometryType::Polygon, vec![]);
+        real.push(Some(square(0.0, 0.0, 10.0)), vec![]);
+        real.push(Some(square(6.0, 6.0, 10.0)), vec![]);
+        assert_eq!(overlaps(&real, &[0, 1]).errors.len(), 1);
     }
 
     #[test]
