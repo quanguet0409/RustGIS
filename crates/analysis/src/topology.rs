@@ -260,6 +260,7 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
 const BOW_TOLERANCE_M: f64 = 0.0002;
 const MAX_BOW_SPLITS: u8 = 20;
 const MAX_DENSIFY_SPLITS: usize = 1_000_000;
+const MAX_LAYER_DENSIFY_SPLITS: usize = 8_000_000;
 
 fn to_plane_gc(c: Coord) -> geo::Coord<f64> {
     let m = lonlat_to_plane(c);
@@ -325,10 +326,10 @@ fn push_lonlat_edge(
 }
 
 fn ring_needs_densify(r: &[Coord]) -> bool {
-    let Some(&first) = r.first() else { return false };
+    let Some((&first, rest)) = r.split_first() else { return false };
     let mut prev = first;
     let mut p_prev = to_plane_gc(first);
-    for &c in &r[1..] {
+    for &c in rest {
         let pc = to_plane_gc(c);
         if edge_split(prev, c, p_prev, pc).is_some() {
             return true;
@@ -345,12 +346,12 @@ fn needs_densify(ds: &Dataset, row: usize) -> bool {
 }
 
 fn densified_ring(r: &[Coord], budget: &mut SplitBudget) -> geo::LineString<f64> {
-    let Some(&first) = r.first() else { return geo::LineString::new(Vec::new()) };
+    let Some((&first, rest)) = r.split_first() else { return geo::LineString::new(Vec::new()) };
     let mut pts = Vec::with_capacity(r.len());
     let mut prev = first;
     let mut p_prev = to_plane_gc(first);
     pts.push(p_prev);
-    for &c in &r[1..] {
+    for &c in rest {
         let pc = to_plane_gc(c);
         push_lonlat_edge(&mut pts, prev, c, p_prev, pc, 0, budget);
         prev = c;
@@ -466,10 +467,16 @@ fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Ch
                 // rejected by an un-densified intersection check.
                 let da = dense_a.get_or_insert_with(|| {
                     let mut budget = SplitBudget { left: split_budget, complete: true };
-                    densified_multipolygon_budget(ds, *ra, &mut budget).map(|m| (m, budget.complete))
+                    let mp = densified_multipolygon_budget(ds, *ra, &mut budget).map(|m| (m, budget.complete));
+                    work += split_budget - budget.left;
+                    mp
                 });
                 let mut budget_b = SplitBudget { left: split_budget, complete: true };
                 let db = densified_multipolygon_budget(ds, *rb, &mut budget_b).map(|m| (m, budget_b.complete));
+                work += split_budget - budget_b.left;
+                if past_limit(work) {
+                    return Checked { skipped, ..Checked::partial(out) };
+                }
                 match (da.as_ref(), db.as_ref()) {
                     (Some((da, true)), Some((db, true))) if da.intersects(db) => rustgis_data::overlay::intersection_fine(da, db),
                     (Some((_, true)), Some((_, true))) => continue,
@@ -512,20 +519,21 @@ fn overlaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Ch
 
 /// Holes in the union of a layer's polygons that no polygon covers (the outer boundary isn't a
 /// gap). Preparing polygons looks at Cancel per feature (densifying bowing lon/lat edges under a
-/// fixed per-feature [`MAX_DENSIFY_SPLITS`] split budget so edges cannot hide gaps under
-/// un-densified chords); the union itself (run on `i64` when the global `i32` grid step exceeds
-/// `0.05 * sliver_width`, so real `>= 1 mm` gaps never round shut) is one step without an internal
-/// Cancel check; each hole after it is checked with [`crate::control::cancelled`] and
-/// [`crate::control::reached`]. On extreme extents where [`rustgis_data::overlay::open`] falls
-/// back, a sliver above 1 m² is kept conservatively.
+/// fixed layer-wide [`MAX_LAYER_DENSIFY_SPLITS`] split budget, identical on every machine, so edges
+/// cannot hide gaps under un-densified chords and held coordinates stay capped); the union itself
+/// (run on `i64` when the global `i32` grid step exceeds `0.05 * sliver_width`, so real `>= 1 mm`
+/// gaps never round shut) is one step without an internal Cancel check; each hole after it is
+/// checked with [`crate::control::cancelled`] and [`crate::control::reached`]. On extreme extents
+/// where [`rustgis_data::overlay::open`] falls back, a sliver above 1 m² is kept conservatively.
 pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
-    gaps_with_budget(ds, rows, MAX_DENSIFY_SPLITS)
+    gaps_with_budget(ds, rows, MAX_LAYER_DENSIFY_SPLITS)
 }
 
 fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checked {
     use geo::CoordsIter;
     let (rows, skipped) = usable(ds, rows);
     let analysis = plane() == Plane::Analysis;
+    let mut budget = SplitBudget { left: split_budget, complete: true };
     let mut prepared = Vec::with_capacity(rows.len());
     crate::control::begin(rows.len());
     for (idx, &r) in rows.iter().enumerate() {
@@ -533,7 +541,6 @@ fn gaps_with_budget(ds: &Dataset, rows: &[usize], split_budget: usize) -> Checke
             return Checked { skipped, ..Checked::partial(Vec::new()) };
         }
         crate::control::reached(idx);
-        let mut budget = SplitBudget { left: split_budget, complete: true };
         let mp = if analysis && needs_densify(ds, r) {
             densified_multipolygon_budget(ds, r, &mut budget)
         } else {
@@ -2188,9 +2195,9 @@ mod tests {
         let steep_gap = pair(46.80, 46.80 + 0.058, true, 0.0);
         assert!(overlaps(&steep_gap, &[0, 1]).errors.is_empty());
         assert!(gaps(&steep_gap, &[0, 1]).errors.is_empty(), "45 deg swapped sloping edge gap");
-        // A 10° latitude-span edge (~1,100 km) also densifies within 0.2 mm (up to
-        // MAX_BOW_SPLITS = 20) and uses fine i64 overlay so neither overlaps nor gaps reports a
-        // false band.
+        // A 10° latitude-span edge (~1,580 km in Web Mercator at 45°N) also densifies within
+        // 0.2 mm (up to MAX_BOW_SPLITS = 20) and uses fine i64 overlay so neither overlaps nor
+        // gaps reports a false band.
         let long_overlap = pair(40.0, 50.0, false, 0.0);
         assert!(overlaps(&long_overlap, &[0, 1]).errors.is_empty(), "10 deg sloping edge overlap");
         assert!(gaps(&long_overlap, &[0, 1]).errors.is_empty(), "10 deg sloping edge gap");
