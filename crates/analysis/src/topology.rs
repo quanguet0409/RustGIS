@@ -292,14 +292,6 @@ fn sliver_width() -> f64 {
     own_length(SLIVER_WIDTH_M).unwrap_or(SLIVER_WIDTH_M)
 }
 
-/// Whether `p` is wider than a hairline sliver: its area exceeds half its perimeter times
-/// [`sliver_width`].
-fn not_sliver(p: &geo::Polygon<f64>) -> bool {
-    use geo::{Euclidean, Length};
-    let perim: f64 = std::iter::once(p.exterior()).chain(p.interiors()).map(|r| Euclidean.length(r)).sum();
-    p.unsigned_area() > (perim * 0.5) * sliver_width()
-}
-
 fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
     a.min().x <= b.max().x && b.min().x <= a.max().x && a.min().y <= b.max().y && b.min().y <= a.max().y
 }
@@ -330,14 +322,16 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
                 continue;
             }
             let inter = a.intersection(b);
-            // Shared edges leave slivers of floating-point area, and sloping longitude/latitude
-            // edges curve in the analysis plane: keep only parts wider than a sliver whose area
-            // reaches a square metre.
-            let real = geo::MultiPolygon::new(inter.0.into_iter().filter(not_sliver).collect());
-            if real.unsigned_area() > least_area() {
-                out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
-                if out.len() >= MAX_ERRORS {
-                    return Checked { skipped, ..Checked::partial(out) };
+            if inter.unsigned_area() > least_area() {
+                // Shared edges leave slivers of floating-point area, and sloping longitude/latitude
+                // edges curve in the analysis plane: strip bands thinner than a sliver before
+                // checking against 1 m² and placing the error marker.
+                let real = rustgis_data::overlay::open(&inter, sliver_width() * 0.5);
+                if real.unsigned_area() > least_area() {
+                    out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&real) });
+                    if out.len() >= MAX_ERRORS {
+                        return Checked { skipped, ..Checked::partial(out) };
+                    }
                 }
             }
         }
@@ -356,11 +350,13 @@ pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
     for poly in &u.0 {
         for hole in poly.interiors() {
             let hole_poly = geo::Polygon::new(hole.clone(), vec![]);
-            if not_sliver(&hole_poly) && hole_poly.unsigned_area() > least_area() {
-                let mp = geo::MultiPolygon::new(vec![hole_poly]);
-                out.push(TopologyError { rows: Vec::new(), at: centre(&mp) });
-                if out.len() >= MAX_ERRORS {
-                    return Checked { skipped, ..Checked::partial(out) };
+            if hole_poly.unsigned_area() > least_area() {
+                let real = rustgis_data::overlay::open(&geo::MultiPolygon::new(vec![hole_poly]), sliver_width() * 0.5);
+                if real.unsigned_area() > least_area() {
+                    out.push(TopologyError { rows: Vec::new(), at: centre(&real) });
+                    if out.len() >= MAX_ERRORS {
+                        return Checked { skipped, ..Checked::partial(out) };
+                    }
                 }
             }
         }
@@ -1975,7 +1971,7 @@ mod tests {
     #[test]
     fn mixed_sliver_and_real_overlap_reports_at_the_real_part_only() {
         // Two polygons share the 9 km sloping edge (a 2.7 m² sliver) and also overlap at a small
-        // real notch (or don't, when the notch is under 1 m²).
+        // real notch — both disconnected and straddling the shared edge.
         let (x1, x2) = (10.00, 10.12);
         let (y1, y2) = (46.8006, 46.7997);
         let on = |x: f64| y1 + (y2 - y1) * (x - x1) / (x2 - x1);
@@ -1985,7 +1981,6 @@ mod tests {
             let mut north = vec![Coord::new(x2, y2), Coord::new(x2, 46.81), Coord::new(x1, 46.81), Coord::new(x1, y1)];
             north.extend(mid.iter().copied());
             north.push(Coord::new(x2, y2));
-            // Add a second part to north inside south at y = 46.795.
             let patch = vec![
                 Coord::new(10.01, 46.795),
                 Coord::new(10.01 + notch_deg, 46.795),
@@ -2007,6 +2002,35 @@ mod tests {
         let errs = overlaps(&real, &[0, 1]).errors;
         assert_eq!(errs.len(), 1);
         assert!((errs[0].at.y - 46.795).abs() < 1e-3, "expected real overlap at 46.795, got {:?}", errs[0].at);
+
+        // Straddling the shared edge at x = 10.004..10.004 + w (strictly before mid[0] = 10.01):
+        // the notch connects directly to the 9 km sliver so `intersection()` returns one
+        // connected polygon.
+        let straddling = |w_m: f64, h_m: f64| {
+            let x_a = 10.004;
+            let x_b = x_a + w_m / 76_000.0;
+            let dy = h_m / 111_320.0;
+            let mut north = vec![Coord::new(x2, y2), Coord::new(x2, 46.81), Coord::new(x1, 46.81), Coord::new(x1, y1)];
+            // Insert a rectangular notch poking south across the shared edge before the mid vertices.
+            north.push(Coord::new(x_a, on(x_a)));
+            north.push(Coord::new(x_a, on(x_a) - dy));
+            north.push(Coord::new(x_b, on(x_b) - dy));
+            north.push(Coord::new(x_b, on(x_b)));
+            north.extend(mid.iter().copied());
+            north.push(Coord::new(x2, y2));
+            let south = vec![Coord::new(x1, y1), Coord::new(x1, 46.79), Coord::new(x2, 46.79), Coord::new(x2, y2), Coord::new(x1, y1)];
+            let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![north]])), vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![south]])), vec![]);
+            ds
+        };
+        // A 0.6 m × 0.6 m straddling notch (~0.36 m²) attached to the 2.7 m² sliver stays under 1 m².
+        assert!(overlaps(&straddling(0.6, 0.6), &[0, 1]).errors.is_empty());
+        // A 2 m × 2 m straddling notch (~4 m²) is still caught even while connected to the 9 km
+        // sliver, and its error point sits at the notch near x = 10.004, not the sliver's middle.
+        let connected = overlaps(&straddling(2.0, 2.0), &[0, 1]).errors;
+        assert_eq!(connected.len(), 1);
+        assert!((connected[0].at.x - 10.004).abs() < 1e-3, "expected error at notch x=10.004, got {:?}", connected[0].at);
     }
 
     #[test]

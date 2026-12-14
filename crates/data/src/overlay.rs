@@ -21,6 +21,8 @@ use i_overlay9::core::overlay_rule::OverlayRule;
 use i_overlay9::float::overlay::{FloatOverlay, OverlayOptions};
 use i_overlay9::float::string_overlay::FloatStringOverlay;
 use i_overlay9::i_float::adapter::FloatPointAdapter;
+use i_overlay9::mesh::float::outline::offset::OutlineOffset as _;
+use i_overlay9::mesh::float::style::OutlineStyle;
 use i_overlay9::string::clip::ClipRule;
 
 /// What an operation keeps of two areas.
@@ -229,6 +231,82 @@ pub trait Overlay {
         let line = |path: Vec<Point>| LineString::from(path.into_iter().map(|p| near.back(p)).collect::<Vec<_>>());
         MultiLineString::new(cut.into_iter().map(line).collect())
     }
+}
+
+fn offset_scale(pts: impl Iterator<Item = Point>, delta: f64) -> Option<f64> {
+    let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for [x, y] in pts {
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        (lo_x, lo_y, hi_x, hi_y) = (lo_x.min(x), lo_y.min(y), hi_x.max(x), hi_y.max(y));
+    }
+    let half = (hi_x - lo_x).max(hi_y - lo_y) * 0.5;
+    if !(half.is_finite() && half > 0.0) {
+        return None;
+    }
+    // Keep the offset bounds well inside `i64`'s 61-bit coordinate budget while resolving `delta`
+    // to 128 grid steps (falling back if `delta` is finer than the grid can express).
+    let want = (delta / 128.0).recip();
+    let cap = (2.0_f64.powi(56)) / (half + 2.0 * delta).max(delta);
+    let scale = want.min(cap);
+    (scale.is_normal() && (delta * scale) >= 1.0).then_some(scale)
+}
+
+/// Removes parts narrower than `2 * half_width` from `mp` by eroding `-half_width` and dilating
+/// the surviving cores back by `+half_width`.
+pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
+    if mp.0.is_empty() || !half_width.is_finite() || half_width <= 0.0 {
+        return mp.clone();
+    }
+    let mut shapes: Vec<Vec<Vec<Point>>> =
+        mp.0.iter()
+            .filter(|p| finite(p))
+            .filter_map(|p| {
+                let mut rings = Vec::with_capacity(1 + p.interiors().len());
+                for (hole, ring) in std::iter::once((false, p.exterior())).chain(p.interiors().iter().map(|r| (true, r))) {
+                    let mut pts = path(ring);
+                    if pts.len() < 3 {
+                        if hole {
+                            continue;
+                        }
+                        return None;
+                    }
+                    let area = double_area(&pts);
+                    if if hole { area > 0.0 } else { area < 0.0 } {
+                        pts.reverse();
+                    }
+                    rings.push(pts);
+                }
+                Some(rings)
+            })
+            .collect();
+    if shapes.is_empty() {
+        return MultiPolygon::new(Vec::new());
+    }
+    let near = Near::of(shapes.iter().flatten().flatten().copied());
+    for shape in &mut shapes {
+        near.bring(shape);
+    }
+    let delta = half_width * near.by;
+    if !delta.is_finite() || delta <= 0.0 {
+        return mp.clone();
+    }
+    let Some(scale) = offset_scale(shapes.iter().flatten().flatten().copied(), delta) else {
+        return mp.clone();
+    };
+    let Ok(eroded) = shapes.outline_custom_fixed_scale_as::<i64>(&OutlineStyle::new(-delta), OverlayOptions::<f64, i64>::ogc(), scale)
+    else {
+        return mp.clone();
+    };
+    if eroded.is_empty() {
+        return MultiPolygon::new(Vec::new());
+    }
+    let Ok(dilated) = eroded.outline_custom_fixed_scale_as::<i64>(&OutlineStyle::new(delta), OverlayOptions::<f64, i64>::ogc(), scale)
+    else {
+        return multipolygon(eroded, near);
+    };
+    multipolygon(dilated, near)
 }
 
 impl Overlay for Polygon<f64> {
@@ -495,5 +573,32 @@ mod tests {
             let cut = MultiLineString::new(vec![vec![(0.25, 0.5), (0.5, 0.5), (bad, 0.5), (1e12, 0.5)].into()]);
             assert_eq!(square.clip(&cut, false).0, [LineString::from(vec![(0.25, 0.5), (0.5, 0.5)])]);
         }
+    }
+
+    #[test]
+    fn open_strips_thin_slivers_and_keeps_connected_core() {
+        // A 9 km × 0.3 mm strip vanishes under a 0.5 mm opening.
+        let strip = geo::Rect::new((0.0, 0.0), (9_000.0, 0.0003)).to_polygon();
+        assert!(open(&MultiPolygon::new(vec![strip.clone()]), 0.0005).0.is_empty());
+        // A 2 m × 2 m square joined to the end of that strip keeps only the ~4 m² core.
+        let core = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon();
+        let joined = strip.union(&core);
+        assert_eq!(joined.0.len(), 1);
+        let opened = open(&joined, 0.0005);
+        assert_eq!(opened.0.len(), 1);
+        assert!((opened.unsigned_area() - 4.0).abs() < 1e-3, "{}", opened.unsigned_area());
+        // An annulus 1000 m across with a 0.5 mm wall (area ≈ 3.14 m²) vanishes too.
+        let ring = |r: f64| -> LineString<f64> {
+            (0..64)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 64.0;
+                    (r * a.cos(), r * a.sin())
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let annulus = Polygon::new(ring(1000.0005), vec![ring(1000.0)]);
+        assert!(annulus.unsigned_area() > 1.0);
+        assert!(open(&MultiPolygon::new(vec![annulus]), 0.0005).0.is_empty());
     }
 }
