@@ -421,11 +421,11 @@ fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
     a.min().x <= b.max().x && b.min().x <= a.max().x && a.min().y <= b.max().y && b.min().y <= a.max().y
 }
 
-/// Pairs of polygons that overlap (share area, not just an edge). Preparing polygon boxes looks at
-/// no Cancel; candidate pairs look at Cancel in both loops. Hairline bands narrower than
-/// [`sliver_width`] (1 mm) are stripped with [`rustgis_data::overlay::open`] before checking
-/// [`least_area`]; on extreme extents where `open` falls back to the unopened input, a sliver
-/// above 1 m² is kept conservatively.
+/// Pairs of polygons that overlap (share area, not just an edge). Preparing polygon boxes and
+/// bowing flags (`needs_densify`) looks at no Cancel; candidate pairs look at Cancel in both loops.
+/// Hairline bands narrower than [`sliver_width`] (1 mm) are stripped with
+/// [`rustgis_data::overlay::open`] before checking [`least_area`]; on extreme extents where `open`
+/// falls back to the unopened input, a sliver above 1 m² is kept conservatively.
 pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
     overlaps_with_budget(ds, rows, MAX_DENSIFY_SPLITS)
 }

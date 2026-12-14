@@ -682,6 +682,22 @@ mod tests {
     }
 
     #[test]
+    fn open_strips_slivers_far_from_origin() {
+        // `FloatPointAdapter` centers around `(min + max) / 2` before multiplying by `scale`,
+        // so slivers far from `(0, 0)` neither overflow `i64` nor fail `offset_scale`.
+        let strip_1e11 = geo::Rect::new((1e11, 1e11), (1e11 + 10.0, 1e11 + 0.0003)).to_polygon();
+        assert!(open(&MultiPolygon::new(vec![strip_1e11]), 0.0005).0.is_empty());
+        let strip_4e13_y0 = geo::Rect::new((4e13, 0.0), (4e13 + 20.0, 0.0003)).to_polygon();
+        assert!(open(&MultiPolygon::new(vec![strip_4e13_y0]), 0.0005).0.is_empty());
+        // A 10 m × 10 m core far from the origin survives alongside a ~1 cm strip (above ULP at 4e13).
+        let strip_4e13 = geo::Rect::new((4e13, 4e13), (4e13 + 100.0, 4e13 + 0.016)).to_polygon();
+        let core_4e13 = geo::Rect::new((4e13, 4e13), (4e13 + 10.0, 4e13 + 10.0)).to_polygon();
+        let opened = open(&strip_4e13.union(&core_4e13), 0.02);
+        assert_eq!(opened.0.len(), 1);
+        assert!((opened.unsigned_area() - 100.0).abs() < 1.0, "{}", opened.unsigned_area());
+    }
+
+    #[test]
     fn union_all_fine_keeps_holes_of_exterior_thinner_than_i32_step() {
         // An exterior 0.02 units tall on a 2e7 extent is narrower than the ~0.031 i32 grid step,
         // so `union_all` drops its hole via `encloses_nothing`; `union_all_fine` evaluates
