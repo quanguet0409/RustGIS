@@ -645,56 +645,62 @@ impl schemars::JsonSchema for Features {
 
 impl<'de> Deserialize<'de> for Features {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Features, D::Error> {
-        let rows = d.deserialize_seq(RowsVisitor)?;
-        let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
-        let padding = rows.iter().fold(0usize, |n, row| n.saturating_add(width - row.attrs.len()));
-        // One anomalously wide row can otherwise multiply a small saved layer into a huge
-        // dense table before project repair has a chance to report excess attributes.
-        const PADDING_FLOOR: usize = 64 << 20;
-        const PADDING_CEILING: usize = 512 << 20;
-        let bytes = padding.saturating_mul(size_of::<Value>());
-        if bytes > PADDING_FLOOR && bytes > memory::planned(PADDING_FLOOR, PADDING_CEILING, 1) {
-            return Err(serde::de::Error::custom(
-                "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
-            ));
-        }
-        // Made columns a part at a time, stopping between parts once the run was cancelled.
-        let mut features = Features::default();
-        let mut rows = rows.into_iter();
-        loop {
-            let part: Vec<Feature> = rows.by_ref().take(columns::PART).collect();
-            if part.is_empty() {
-                break;
-            }
-            features.try_extend_read(part, width).map_err(|_| serde::de::Error::custom("not enough memory to store the layer's rows"))?;
-            progress::check().map_err(serde::de::Error::custom)?;
-        }
-        Ok(features)
+        d.deserialize_seq(RowsVisitor)
     }
 }
 
-/// A layer's saved rows, read one at a time, stopping between them once the run reading them was
-/// cancelled ([`progress::check`]): a project opened on the desktop's thread for reading can hold
-/// a layer of millions of rows.
+/// Fill columns one part at a time, checking Cancel between parts. A large layer never needs
+/// a second copy of all its cells in row form.
 struct RowsVisitor;
 
 impl<'de> serde::de::Visitor<'de> for RowsVisitor {
-    type Value = Vec<Feature>;
+    type Value = Features;
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a list of features")
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Feature>, A::Error> {
-        // As serde's own `Vec` reads a list: room for what it says it holds, up to a cap.
-        let mut rows = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
-        while let Some(row) = seq.next_element::<Feature>()? {
-            if rows.len() % 4096 == 4095 {
-                progress::check().map_err(serde::de::Error::custom)?;
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Features, A::Error> {
+        use serde::de::Error as _;
+
+        // One anomalously wide row can otherwise multiply a small saved layer into a huge
+        // dense table before project repair has a chance to report excess attributes.
+        const PADDING_FLOOR: usize = 64 << 20;
+        const PADDING_CEILING: usize = 512 << 20;
+
+        let mut features = Features::default();
+        let mut width = 0;
+        let mut padding = 0usize;
+        // Worked out once per read, the first time the padding passes the floor.
+        let mut limit = None;
+        loop {
+            let mut part = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(columns::PART));
+            while part.len() < columns::PART {
+                let Some(row) = seq.next_element::<Feature>()? else { break };
+                part.push(row);
             }
-            rows.push(row);
+            if part.is_empty() {
+                return Ok(features);
+            }
+            let last = part.len() < columns::PART;
+            let next_width = part.iter().map(|row| row.attrs.len()).max().unwrap_or(0).max(width);
+            // Widening pads the columns already built as well as the incoming rows. The total
+            // missing-cell count can only grow, so bound it before reserving each part.
+            padding = padding.saturating_add(features.len().saturating_mul(next_width - width));
+            padding = part.iter().fold(padding, |n, row| n.saturating_add(next_width - row.attrs.len()));
+            let bytes = padding.saturating_mul(size_of::<Value>());
+            if bytes > PADDING_FLOOR && bytes > *limit.get_or_insert_with(|| memory::planned(PADDING_FLOOR, PADDING_CEILING, 1)) {
+                return Err(A::Error::custom(
+                    "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
+                ));
+            }
+            features.try_extend_read(part, next_width).map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
+            progress::check().map_err(A::Error::custom)?;
+            if last {
+                return Ok(features);
+            }
+            width = next_width;
         }
-        Ok(rows)
     }
 }
 
@@ -871,12 +877,8 @@ impl Dataset {
         if to.is_identity() {
             return Ok(Vec::new());
         }
-        let mut places = ReadPlaces::default();
         let generation = raster::crs::grid_generation();
-        for (i, g) in self.features.rows().filter_map(RowRef::geometry).enumerate() {
-            stop_when_asked(i)?;
-            places.count(g, &to);
-        }
+        let places = ReadPlaces::of(&self.features, &to)?;
         // The pass converted every place: the layer's box comes from it, not from another.
         self.features.keep_lonlat_extent(self.coord_crs(), generation, places.all);
         Ok(places.notes(self.coord_crs()).collect())
@@ -1380,6 +1382,9 @@ pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<us
     }
 }
 
+/// The rows a thread of [`ReadPlaces::of`] takes at a time.
+const PLACES_PIECE: usize = 512;
+
 /// Places a reader keeps in the source's system, counted across a whole read.
 #[derive(Default)]
 pub(crate) struct ReadPlaces {
@@ -1411,6 +1416,72 @@ impl ReadPlaces {
         } else {
             self.unplaced += 1;
         }
+    }
+
+    /// Every feature of `features` counted by `to`, on [`io::conversion_threads`] threads, this
+    /// one among them: each takes the next [`PLACES_PIECE`] rows until none are left, looking at
+    /// Cancel before each piece, and once more after they all finish. The counts and box don't
+    /// depend on which thread counted which row. A thread the OS refuses leaves its share to the
+    /// others; one that panics passes its panic on.
+    pub(crate) fn of(features: &Features, to: &raster::Reprojection) -> std::result::Result<Self, String> {
+        Self::on(features, to, io::conversion_threads(features.len()))
+    }
+
+    /// [`ReadPlaces::of`] on `threads` threads.
+    fn on(features: &Features, to: &raster::Reprojection, threads: usize) -> std::result::Result<Self, String> {
+        let n = features.len();
+        if threads <= 1 || cfg!(target_arch = "wasm32") {
+            let mut places = ReadPlaces::default();
+            for (i, g) in features.rows().filter_map(RowRef::geometry).enumerate() {
+                stop_when_asked(i)?;
+                places.count(g, to);
+            }
+            return Ok(places);
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let stopped = AtomicBool::new(false);
+        let probe = progress::current();
+        let work = || -> std::result::Result<ReadPlaces, String> {
+            let _probe = progress::install(probe.clone());
+            let mut places = ReadPlaces::default();
+            while !stopped.load(Relaxed) {
+                let start = next.fetch_add(PLACES_PIECE, Relaxed);
+                if start >= n {
+                    break;
+                }
+                if let Err(e) = progress::check() {
+                    stopped.store(true, Relaxed);
+                    return Err(e.to_string());
+                }
+                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| features.geometry(i)) {
+                    places.count(g, to);
+                }
+            }
+            Ok(places)
+        };
+        let counted = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+            let mut counted = vec![work()];
+            for h in others {
+                match h.join() {
+                    Ok(r) => counted.push(r),
+                    Err(p) => std::panic::resume_unwind(p),
+                }
+            }
+            counted
+        });
+        // A Cancel that came after the last piece was taken, which no thread may have seen.
+        progress::check().map_err(|e| e.to_string())?;
+        counted.into_iter().try_fold(ReadPlaces::default(), |all, r| {
+            let r = r?;
+            Ok(ReadPlaces {
+                placed: all.placed + r.placed,
+                unplaced: all.unplaced + r.unplaced,
+                beyond: all.beyond + r.beyond,
+                all: all.all.union(&r.all),
+            })
+        })
     }
 
     pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = loss::Note> {
@@ -2048,6 +2119,29 @@ mod tests {
         ds
     }
 
+    /// A read's pass over a large layer's places counts on several threads what one counts
+    /// alone: the same features placed, unplaced and past longitude/latitude, and the same box.
+    #[test]
+    fn a_large_reads_places_are_counted_as_on_one_thread() {
+        let utm = raster::Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+        for i in 0..20_000u32 {
+            // Every 97th point lies where UTM can't place it.
+            let x = if i % 97 == 0 { 1e9 } else { 400_000.0 + f64::from(i) * 7.0 };
+            ds.push(Some(Geometry::Point(Coord::new(x, 5_300_000.0 + f64::from(i % 500) * 11.0))), vec![]);
+        }
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        let to = ds.lonlat_conversion().map(raster::Reprojection::unnoted).unwrap();
+        let threaded = ReadPlaces::on(&ds.features, &to, 4).unwrap();
+        let mut alone = ReadPlaces::default();
+        for g in ds.features.rows().filter_map(RowRef::geometry) {
+            alone.count(g, &to);
+        }
+        assert_eq!((threaded.placed, threaded.unplaced, threaded.beyond), (alone.placed, alone.unplaced, alone.beyond));
+        assert_eq!((threaded.placed, threaded.unplaced), (19_793, 207));
+        assert_eq!(threaded.all, alone.all);
+    }
+
     /// The box in longitude/latitude a pass over every place finds now, keeping nothing.
     fn fresh_lonlat_extent(ds: &Dataset) -> Extent {
         ds.lonlat_extent_of(ds.features.rows().filter_map(RowRef::geometry))
@@ -2115,6 +2209,34 @@ mod tests {
             let kept = read.features.kept_lonlat_extent(read.coord_crs());
             assert_eq!(kept, Some(fresh_lonlat_extent(&read)), "{name}");
         }
+    }
+
+    #[test]
+    fn saved_rows_widen_an_earlier_part_without_changing_its_values() {
+        let mut rows: Vec<_> = (0..columns::PART)
+            .map(|i| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(i as f64, 2.0))), vec![Value::Int(-3)]))
+            .collect();
+        rows.push(Feature::new(100_000, None, vec![Value::Null, Value::Text("late".into())]));
+        rows.push(Feature::new(100_001, None, vec![]));
+
+        let saved = serde_json::to_string(&rows).unwrap();
+        let features: Features = serde_json::from_str(&saved).unwrap();
+        assert_eq!(features.table.parts().iter().map(|p| p.len()).collect::<Vec<_>>(), [columns::PART, 2]);
+        for row in &mut rows {
+            row.attrs.resize(2, Value::Null);
+        }
+        assert_eq!(serde_json::to_string(&features).unwrap(), serde_json::to_string(&rows).unwrap());
+    }
+
+    #[test]
+    fn saved_rows_bound_padding_when_a_late_row_widens_the_table() {
+        let mut rows = vec![Feature::new(1, None, vec![]); columns::PART];
+        let width = (512 << 20) / (columns::PART * size_of::<Value>()) + 1;
+        rows.push(Feature::new(2, None, vec![Value::Null; width]));
+
+        let saved = serde_json::to_string(&rows).unwrap();
+        let err = serde_json::from_str::<Features>(&saved).unwrap_err();
+        assert!(err.to_string().starts_with("row widths would add too much attribute padding"), "{err}");
     }
 
     /// A dataset held in another system saves its features there, exactly, with the system
