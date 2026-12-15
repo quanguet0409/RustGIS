@@ -17145,7 +17145,10 @@ fn stac_download_saves_each_items_asset() {
     let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
+    let before = (s.undo_depth(), s.dirty());
     let r = s.run("stac.download", &json!({"items": [url("a"), url("b")], "folder": dir})).unwrap();
+    // Saving files edits nothing: no Undo step, and the project isn't marked unsaved.
+    assert_eq!((s.undo_depth(), s.dirty()), before, "{r}");
     assert_eq!((r["downloaded"].as_u64(), r["reused"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0), Some(0)), "{r}");
     let saved: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| std::fs::read(f.as_str().unwrap()).unwrap()).collect();
     assert_eq!(saved, [b"a".to_vec(), b"b".to_vec()], "{r}");
