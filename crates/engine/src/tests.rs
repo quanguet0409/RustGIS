@@ -17199,6 +17199,12 @@ fn stac_download_saves_each_items_asset() {
     let (item_base, _) = serve_files(vec![("/abs.json".into(), abs_item.to_string().into_bytes())]);
     let r_abs = s.run("stac.download", &json!({"items": [{"url": format!("{item_base}/abs.json")}], "folder": dir})).unwrap();
     assert_eq!(r_abs["downloaded"].as_u64(), Some(1), "{r_abs}");
+    // Non-string `asset` (top-level or per-item) is refused instead of falling back silently.
+    let bad_top = s.run("stac.download", &json!({"items": [url("a")], "asset": 5, "folder": dir})).unwrap_err();
+    assert!(bad_top.contains("asset must be a key name"), "{bad_top}");
+    let bad_item =
+        s.run("stac.download", &json!({"items": [{"url": format!("{item_base}/abs.json"), "asset": ["red"]}], "folder": dir})).unwrap_err();
+    assert!(bad_item.contains("asset must be a key name"), "{bad_item}");
     // A non-regular entry at the target path (e.g. a directory or dangling symlink) is refused
     // and left untouched.
     let path = std::path::PathBuf::from(r["files"][0].as_str().unwrap());

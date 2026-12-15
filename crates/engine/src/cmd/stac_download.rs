@@ -63,7 +63,7 @@ mod desktop {
         }
         let folder = ps(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or("give folder (where the files are saved)")?;
         let folder = PathBuf::from(folder);
-        let asset = ps(p, "asset").map(str::to_string);
+        let asset = parse_asset_key(p)?.map(str::to_string);
         let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         let items = items.clone();
         Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous)))
@@ -177,11 +177,7 @@ mod desktop {
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
         let fail = |e: String| (Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
-        let item_asset = match given.get("asset") {
-            None | Some(Value::Null) => asset,
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(_) => return Err(fail("asset must be a key name".into())),
-        };
+        let item_asset = parse_asset_key(given).map_err(fail)?.or(asset);
         let (key, href) = item.asset_href(item_asset).map_err(fail)?;
         if !is_web_href(&href) {
             return Err(fail(format!("its {key} asset is not at a web address")));
@@ -208,6 +204,16 @@ mod desktop {
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         rustgis_data::io::write_atomic(&path, &bytes).map_err(|e| fail(e.to_string()))?;
         Ok((path, false, cut))
+    }
+
+    /// Reads an optional `"asset"` key name, refusing non-string, non-null values rather than
+    /// falling back silently.
+    fn parse_asset_key(v: &Value) -> Result<Option<&str>, String> {
+        match v.get("asset") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err("asset must be a key name".into()),
+        }
     }
 
     /// Whether `href` (or its unwrapped `rustgis-login:` address) is an http(s) web address
