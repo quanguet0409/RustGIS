@@ -2510,7 +2510,7 @@ fn downloadable(item: &Item) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
-    let count = st.items.iter().filter(|i| downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
+    let count = st.ticked.iter().filter(|(c, id)| st.items.iter().any(|i| downloadable(i) && &i.collection == c && &i.id == id)).count();
     let mut go = false;
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
@@ -2540,10 +2540,11 @@ fn download_params(
     ticked: &std::collections::BTreeSet<(String, String)>,
     folder: &str,
 ) -> serde_json::Value {
+    let mut seen = std::collections::HashSet::new();
     let items: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())))
+        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())) && seen.insert((&i.collection, &i.id)))
         .map(|(n, i)| {
             let mut given = match &i.url {
                 Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
@@ -3094,12 +3095,15 @@ mod tests {
         unticked.id = "not this one".into();
         let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
         let chosen = ["visual".to_string(), String::new(), "data".to_string()];
-        let p = download_params(&[public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        let p = download_params(&[public.clone(), local.clone(), unticked.clone()], &chosen, &ticked, "tiles");
         assert_eq!(p["folder"], "tiles");
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        // A repeated item is included once.
+        let p_dup = download_params(&[public.clone(), public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
         // A local item with no address of its own can't be read again, so it can't be ticked.
         let mut nameless = json_test_item(true);
         nameless.origin_reach = Reach::Local;

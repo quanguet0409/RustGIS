@@ -177,7 +177,8 @@ mod desktop {
         let fail = |e: String| (Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let (key, href) = item.asset_href(given.get("asset").and_then(Value::as_str).or(asset)).map_err(fail)?;
-        if !(href.starts_with("https://") || href.starts_with("http://")) {
+        let lower = href.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
             return Err(fail(format!("its {key} asset is not at a web address")));
         }
         let media = item.pick(Some(&key)).map(|a| a.media_type.clone()).unwrap_or_default();
