@@ -2510,7 +2510,7 @@ fn downloadable(item: &Item) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
-    let count = st.ticked.iter().filter(|(c, id)| st.items.iter().any(|i| downloadable(i) && &i.collection == c && &i.id == id)).count();
+    let count = st.ticked.len();
     let mut go = false;
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {

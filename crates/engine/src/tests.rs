@@ -17175,9 +17175,15 @@ fn stac_download_saves_each_items_asset() {
     let long = "n".repeat(170);
     let (base, _) = serve_stac_items(&[&long]);
     let mark = s.notice_mark();
-    s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    let r = s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    assert_eq!(r["downloaded"].as_u64(), Some(1), "{r}");
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.loss() == Some(LossCode::ChangedCut)), "{notices:?}");
+    // An upper-case HTTP scheme is accepted.
+    let (base, _) = serve_stac_items(&["upper"]);
+    let upper = base.replacen("http://", "HTTP://", 1);
+    let r = s.run("stac.download", &json!({"items": [{"url": format!("{upper}/upper.json")}], "folder": dir})).unwrap();
+    assert_eq!(r["downloaded"].as_u64(), Some(1), "{r}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
