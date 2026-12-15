@@ -17179,11 +17179,26 @@ fn stac_download_saves_each_items_asset() {
     assert_eq!(r["downloaded"].as_u64(), Some(1), "{r}");
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.loss() == Some(LossCode::ChangedCut)), "{notices:?}");
-    // An upper-case HTTP scheme is accepted.
+    // An upper-case HTTP scheme is accepted (both item URL and absolute asset href), and a
+    // repeated item in one call saves one file.
     let (base, _) = serve_stac_items(&["upper"]);
     let upper = base.replacen("http://", "HTTP://", 1);
-    let r = s.run("stac.download", &json!({"items": [{"url": format!("{upper}/upper.json")}], "folder": dir})).unwrap();
-    assert_eq!(r["downloaded"].as_u64(), Some(1), "{r}");
+    let r = s
+        .run(
+            "stac.download",
+            &json!({"items": [{"url": format!("{upper}/upper.json")}, {"url": format!("{upper}/upper.json")}], "folder": dir}),
+        )
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["files"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    let (asset_base, _) = serve_files(vec![("/abs.tif".into(), b"abs".to_vec())]);
+    let abs_item = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "abs-upper",
+        "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+        "assets": {"data": {"href": format!("{}/abs.tif", asset_base.replacen("http://", "HTTP://", 1)), "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (item_base, _) = serve_files(vec![("/abs.json".into(), abs_item.to_string().into_bytes())]);
+    let r_abs = s.run("stac.download", &json!({"items": [{"url": format!("{item_base}/abs.json")}], "folder": dir})).unwrap();
+    assert_eq!(r_abs["downloaded"].as_u64(), Some(1), "{r_abs}");
     // A non-regular entry at the target path (e.g. a directory or dangling symlink) is refused
     // and left untouched.
     let path = std::path::PathBuf::from(r["files"][0].as_str().unwrap());

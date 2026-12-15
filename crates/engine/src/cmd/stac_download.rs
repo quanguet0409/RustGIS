@@ -26,7 +26,7 @@ fn download_work(_: &Session, _: &Value) -> Result<Work, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use desktop::download_work;
+pub(crate) use desktop::download_work;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop {
@@ -52,7 +52,7 @@ mod desktop {
     /// The most bytes of a file name before its digest and extension: file systems limit bytes.
     const MAX_NAME: usize = 150;
 
-    pub(super) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
+    pub(crate) fn download_work(s: &Session, p: &Value) -> Result<Work, String> {
         if s.downloads_files() {
             return Err("the web app can't save to a folder; download STAC assets in the desktop app".into());
         }
@@ -94,6 +94,7 @@ mod desktop {
         rustgis_data::progress::begin(items.len());
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let mut made = Made::default();
+        rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed) = (Vec::new(), Vec::new());
@@ -190,6 +191,7 @@ mod desktop {
         if path.symlink_metadata().is_ok() {
             return Err(fail(format!("{} already exists and is not a regular file", path.display())));
         }
+        rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
@@ -198,6 +200,7 @@ mod desktop {
         if bytes.is_empty() {
             return Err(fail(format!("the server sent no bytes for its {key} asset")));
         }
+        rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         rustgis_data::io::write_atomic(&path, &bytes).map_err(|e| fail(e.to_string()))?;
         Ok((path, false, cut))
     }
