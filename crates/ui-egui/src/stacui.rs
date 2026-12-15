@@ -710,8 +710,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                         st.formula = None;
                     }
                     st.counted = true;
-                    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
-                    st.items = items;
+                    set_items(st, items);
                     st.searched_area = st.asked_area;
                     show_footprints(app);
                 }
@@ -850,9 +849,7 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
         st.formula = None;
     }
     st.counted = true;
-    let items = walk.into_items();
-    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
-    st.items = items;
+    set_items(st, walk.into_items());
     st.searched_area = st.asked_area;
     show_footprints(app);
 }
@@ -1098,8 +1095,7 @@ fn landed_link(app: &mut RustGisApp, requested_url: &str, r: Result<cache::Fetch
             Ok(mut item) => {
                 item.url.get_or_insert_with(|| effective_url.to_string());
                 app.ui.stac.collection = item.collection.clone();
-                app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
-                app.ui.stac.items = vec![item.clone()];
+                set_items(&mut app.ui.stac, vec![item.clone()]);
                 app.ui.stac.details = None;
                 app.ui.stac.json = None;
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1297,12 +1293,20 @@ pub(crate) fn switch_api(st: &mut State, url: &str) {
     keep_preset_sort_for_its_api(st);
 }
 
+/// Lists `items` in place of what was listed, each with its default asset chosen. The ticks go with
+/// the old list: another one's item of the same collection and id wasn't ticked.
+fn set_items(st: &mut State, items: Vec<stac::Item>) {
+    st.ticked.clear();
+    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
+    st.items = items;
+}
+
 /// Forgets what was listed for the last API or catalog, and what is still on its way from it: a
 /// late answer would otherwise land under the new one. An asset being signed or a link being
 /// opened was asked for already and goes on.
 fn drop_listing(st: &mut State) {
     st.collections.clear();
-    st.items.clear();
+    set_items(st, Vec::new());
     // The open inspector belongs to a card of the list, and so does a read still going for it.
     (st.details, st.json) = (None, None);
     #[cfg(not(target_arch = "wasm32"))]
@@ -3064,6 +3068,21 @@ mod tests {
     use crate::RustGisApp;
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_new_list_starts_with_nothing_ticked() {
+        let mut app = RustGisApp::with_sample();
+        let st = &mut app.ui.stac;
+        let item = json_test_item(false);
+        let key = (item.collection.clone(), item.id.clone());
+        set_items(st, vec![item.clone()]);
+        st.ticked.insert(key.clone());
+        set_items(st, vec![item.clone()]);
+        assert!(st.ticked.is_empty(), "{:?}", st.ticked);
+        st.ticked.insert(key);
+        drop_listing(st);
+        assert!(st.ticked.is_empty() && st.items.is_empty(), "{:?}", st.ticked);
+    }
+
     #[test]
     fn only_the_ticked_items_are_downloaded_each_with_its_chosen_asset() {
         let public = json_test_item(true);

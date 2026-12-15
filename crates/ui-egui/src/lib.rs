@@ -5004,12 +5004,7 @@ impl RustGisApp {
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
             // Table exports, field packages and STAC downloads can all work on large inputs.
-            if matches!(id, "share.exportTable" | "offline.package" | "stac.download") {
-                let command = match id {
-                    "offline.package" => "offline.package",
-                    "stac.download" => "stac.download",
-                    _ => "share.exportTable",
-                };
+            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
