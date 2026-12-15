@@ -177,7 +177,12 @@ mod desktop {
         let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
         let fail = |e: String| (Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
-        let (key, href) = item.asset_href(given.get("asset").and_then(Value::as_str).or(asset)).map_err(fail)?;
+        let item_asset = match given.get("asset") {
+            None | Some(Value::Null) => asset,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(fail("asset must be a key name".into())),
+        };
+        let (key, href) = item.asset_href(item_asset).map_err(fail)?;
         if !is_web_href(&href) {
             return Err(fail(format!("its {key} asset is not at a web address")));
         }
@@ -205,7 +210,8 @@ mod desktop {
         Ok((path, false, cut))
     }
 
-    /// Whether `href` (or its unwrapped `rustgis-login:` address) is an http(s) web address.
+    /// Whether `href` (or its unwrapped `rustgis-login:` address) is an http(s) web address
+    /// (`Item::check_asset_scheme` also allows `s3://`, which is #4694).
     pub(super) fn is_web_href(href: &str) -> bool {
         let lower = logins::inner(href).to_ascii_lowercase();
         lower.starts_with("https://") || lower.starts_with("http://")
@@ -217,7 +223,8 @@ mod desktop {
     /// is the one asked for (ids repeat between collections and catalogs). Also says whether the
     /// name was too long and lost its end, which keeps the id in front.
     pub(super) fn file_name(id: &str, href: &str, media: &str) -> (String, bool) {
-        let address = href.split(['?', '#']).next().unwrap_or_default();
+        let unwrapped = logins::inner(href);
+        let address = unwrapped.split(['?', '#']).next().unwrap_or_default();
         let last = clean(address.rsplit('/').next().unwrap_or_default());
         let id = clean(id);
         let stem = last.rsplit_once('.').map_or(last.as_str(), |(s, _)| s);
@@ -241,7 +248,7 @@ mod desktop {
             || (device.len() == 4
                 && (device.starts_with("COM") || device.starts_with("LPT"))
                 && device.ends_with(|c: char| c.is_ascii_digit()));
-        let digest: String = Sha256::digest(href.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let digest: String = Sha256::digest(unwrapped.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         (format!("{}{whole}_{digest}.{extension}", if reserved { "_" } else { "" }), cut)
     }
 
@@ -272,6 +279,11 @@ mod desktop {
             assert_eq!(parts("con", "https://x.org/con", ""), "_con.dat");
             // One id and file name from two places (two collections) are two files.
             assert_ne!(file_name("T1", "https://x.org/a/B04.tif", "").0, file_name("T1", "https://x.org/b/B04.tif", "").0);
+            // A login-bound address keeps the same file name across activations and matches plain.
+            let b1 = rustgis_data::login_address::bind("0123456789abcdef", "https://x.org", "https://x.org/a/B04.tif").unwrap();
+            let b2 = rustgis_data::login_address::bind("fedcba9876543210", "https://x.org", "https://x.org/a/B04.tif").unwrap();
+            assert_eq!(file_name("T1", &b1, "").0, file_name("T1", "https://x.org/a/B04.tif", "").0);
+            assert_eq!(file_name("T1", &b1, "").0, file_name("T1", &b2, "").0);
             // A long stem is cut, the id before it kept whole.
             let stem = "s".repeat(300);
             let (long, cut) = file_name("item-7", &format!("https://x.org/{stem}.tif"), "");

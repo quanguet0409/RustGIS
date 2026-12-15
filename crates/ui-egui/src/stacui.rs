@@ -3105,6 +3105,7 @@ mod tests {
         assert!(st.ticked.is_empty() && st.items.is_empty(), "{:?}", st.ticked);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_the_ticked_items_are_downloaded_each_with_its_chosen_asset() {
         let public = json_test_item(true);
