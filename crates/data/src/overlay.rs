@@ -279,9 +279,10 @@ fn offset_scale(pts: impl Iterator<Item = Point>, delta: f64) -> Option<f64> {
         return None;
     }
     // Keep the offset bounds well inside `i64`'s 61-bit coordinate budget while resolving `delta`
-    // to 128 grid steps (falling back if `delta` is finer than the grid can express).
-    let want = (delta / 128.0).recip();
-    let cap = (2.0_f64.powi(56)) / (half + 2.0 * delta).max(delta);
+    // to 1024 grid steps (so bands just past `2 * delta` survive rounding while bands below it are
+    // still eroded away; falling back if `delta` is finer than the grid can express).
+    let want = (delta / 1024.0).recip();
+    let cap = (2.0_f64.powi(56)) / (half + 2.0 * delta);
     let scale = want.min(cap);
     (scale.is_normal() && (delta * scale) >= 1.0).then_some(scale)
 }
@@ -300,16 +301,12 @@ pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
             .filter_map(|p| {
                 let mut rings = Vec::with_capacity(1 + p.interiors().len());
                 for (hole, ring) in std::iter::once((false, p.exterior())).chain(p.interiors().iter().map(|r| (true, r))) {
-                    let mut pts = path(ring);
+                    let pts = path(ring);
                     if pts.len() < 3 {
                         if hole {
                             continue;
                         }
                         return None;
-                    }
-                    let area = double_area(&pts);
-                    if if hole { area > 0.0 } else { area < 0.0 } {
-                        pts.reverse();
                     }
                     rings.push(pts);
                 }
@@ -322,6 +319,14 @@ pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
     let near = Near::of(shapes.iter().flatten().flatten().copied());
     for shape in &mut shapes {
         near.bring(shape);
+        // Orient rings after `Near::bring` scales tiny coordinates into ordinary range so
+        // sub-underflow rings receive the right winding.
+        for (idx, pts) in shape.iter_mut().enumerate() {
+            let area = double_area(pts);
+            if if idx > 0 { area > 0.0 } else { area < 0.0 } {
+                pts.reverse();
+            }
+        }
     }
     let delta = half_width * near.by;
     if !delta.is_finite() || delta <= 0.0 {
@@ -698,15 +703,29 @@ mod tests {
     }
 
     #[test]
+    fn open_orients_tiny_clockwise_and_counterclockwise_squares_equivalently() {
+        let s = 2.0_f64.powi(-600);
+        let half_w = 2.0_f64.powi(-603);
+        let ccw = Polygon::new(LineString::from(vec![(0.0, 0.0), (s, 0.0), (s, s), (0.0, s), (0.0, 0.0)]), vec![]);
+        let cw = Polygon::new(LineString::from(vec![(0.0, 0.0), (0.0, s), (s, s), (s, 0.0), (0.0, 0.0)]), vec![]);
+        let open_ccw = open(&MultiPolygon::new(vec![ccw]), half_w);
+        let open_cw = open(&MultiPolygon::new(vec![cw]), half_w);
+        assert_eq!(open_ccw.0.len(), 1);
+        assert_eq!(open_cw.0.len(), 1);
+    }
+
+    #[test]
     fn union_all_fine_keeps_holes_of_exterior_thinner_than_i32_step() {
-        // An exterior 0.02 units tall on a 2e7 extent is narrower than the ~0.031 i32 grid step,
-        // so `union_all` drops its hole via `encloses_nothing`; `union_all_fine` evaluates
-        // `encloses_nothing` on the i64 grid and keeps the hole intact.
+        // The i32 grid step for a 2e7 extent is 0.015625, so centering a 0.006-tall exterior
+        // inside one grid cell (`y = 0.005..0.011`) collapses it to a line on the ordinary grid
+        // (`union_all` produces no holes), whereas `union_all_fine` keeps its hole intact.
         let holed = Polygon::new(
-            LineString::from(vec![(0.0, 0.0), (1000.0, 0.0), (1000.0, 0.02), (0.0, 0.02), (0.0, 0.0)]),
-            vec![LineString::from(vec![(10.0, 0.005), (990.0, 0.005), (990.0, 0.015), (10.0, 0.015), (10.0, 0.005)])],
+            LineString::from(vec![(0.0, 0.005), (1000.0, 0.005), (1000.0, 0.011), (0.0, 0.011), (0.0, 0.005)]),
+            vec![LineString::from(vec![(10.0, 0.006), (990.0, 0.006), (990.0, 0.010), (10.0, 0.010), (10.0, 0.006)])],
         );
         let far = geo::Rect::new((20_000_000.0, 0.0), (20_000_100.0, 100.0)).to_polygon();
+        let ordinary = union_all([&holed, &far]);
+        assert!(ordinary.0.iter().all(|p| p.interiors().is_empty()), "ordinary union should collapse thin exterior's hole");
         let fine = union_all_fine([&holed, &far]);
         assert!(fine.0.iter().any(|p| !p.interiors().is_empty()), "fine union must keep thin exterior's hole");
     }
