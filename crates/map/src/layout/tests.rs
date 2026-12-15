@@ -966,6 +966,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1342,7 +1343,7 @@ fn a_frame_centred_on_a_pole_is_drawn_there_on_a_polar_map() {
     for (lon, lat) in [(300.0, 40.0), (-500.0, -60.0)] {
         let at = merc.to_lonlat(frame_camera(&merc, Coord::new(lon, lat), 60_000_000.0, 0.0, 0.0).center).unwrap();
         let turns = (at.x - lon).rem_euclid(360.0);
-        assert!((turns < 1e-6 || turns > 360.0 - 1e-6) && (at.y - lat).abs() < 1e-6, "({lon}, {lat}) drawn at {at:?}");
+        assert!(!(1e-6..=360.0 - 1e-6).contains(&turns) && (at.y - lat).abs() < 1e-6, "({lon}, {lat}) drawn at {at:?}");
     }
     let cam = frame_camera(&merc, south, 60_000_000.0, 0.0, 0.0);
     let at = merc.to_lonlat(cam.center).unwrap();
@@ -1480,6 +1481,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
+                hide_graticule: false,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2341,6 +2343,7 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,

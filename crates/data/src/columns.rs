@@ -145,7 +145,9 @@ impl Col {
         let Ok(mut raw_idx) = reserved::<u16>(len) else {
             return Col::dense(values);
         };
-        let mut map: std::collections::HashMap<ValueKey<'_>, u16> = std::collections::HashMap::new();
+        // A fast hash: SipHash took about a twelfth of a whole GeoPackage read's time. The seed is
+        // still random for each process, and the table holds at most `DICT16_MAX` values.
+        let mut map: std::collections::HashMap<ValueKey<'_>, u16, foldhash::fast::RandomState> = Default::default();
         let mut first_at: Vec<usize> = Vec::new();
         for (row, v) in values.iter().enumerate() {
             let key = ValueKey::of(v);
@@ -894,7 +896,13 @@ impl ReadBuilder {
         } else if let Some(tail) = self.table.parts.last_mut() {
             tail.encode_cols(Some(self.last_headroom));
         }
-        crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
+        crate::Features {
+            table: Arc::new(self.table),
+            shapes: Default::default(),
+            lonlat_extent: Default::default(),
+            max_id: None,
+            id_floor: 0,
+        }
     }
 }
 

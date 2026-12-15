@@ -29,6 +29,9 @@ mod symbology_copy;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/geotiff_crs.rs"]
+mod geotiff_crs;
 
 #[path = "tests/esri_packages.rs"]
 mod esri_packages;
@@ -94,11 +97,13 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod keyframe_turn;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_shrink;
 mod label_stack;
+mod line_arrows;
 #[path = "tests/point_clusters.rs"]
 mod point_clusters;
 #[path = "tests/point_displacement.rs"]
@@ -222,6 +227,9 @@ mod tile_fetch_error;
 
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
+
+#[path = "tests/layout_legend_frame.rs"]
+mod layout_legend_frame;
 
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
@@ -1535,7 +1543,8 @@ fn a_scripts_error_says_where_it_stopped() {
     use crate::cmd::workflows::script_error_at;
     let stop = |s: &mut Session, script: &str, starts: &str| {
         let e = s.run("script.run", &json!({"script": script})).unwrap_err();
-        assert!(e.starts_with(starts), "{e}");
+        let detail = if rustgis_data::error::ErrorCode::from_message(&e).is_some() { e.split_once("] ").unwrap().1 } else { &e };
+        assert!(detail.starts_with(starts), "{e}");
         script_error_at(script, &e)
     };
     let mut s = numbered_points(&[1]);
@@ -1733,6 +1742,76 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
     let strokes = entry("layer.lineStrokes", "strokes");
     for named in [r#""width"?: points|null (1/96 inch;"#, r#""offset"?: points (1/96 inch;"#] {
         assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
+    // So do the other symbol lengths (#4205): line marks, fill patterns, diagrams, effects,
+    // aggregations, graphics, layout outlines, and the three label lengths drawn as a symbol's.
+    for (cmd, key) in [
+        ("layer.symbolBy", "size"),
+        ("layer.symbolBy", "strokeWidth"),
+        ("layer.diagram", "size"),
+        ("layer.diagram", "outline"),
+        ("layer.shadow", "dx"),
+        ("layer.shadow", "dy"),
+        ("layer.shadow", "blur"),
+        ("layer.glow", "spread"),
+        ("layer.glow", "blur"),
+        ("layer.aggregation", "size"),
+        ("layer.aggregation", "distance"),
+        ("layer.aggregation", "ringWidth"),
+        ("layer.aggregation", "gap"),
+        ("layer.aggregation", "centerSize"),
+        ("layer.aggregation", "symbolSize"),
+        ("layer.aggregation", "radius"),
+        ("graphics.add", "width"),
+        ("graphics.add", "size"),
+        ("graphics.style", "width"),
+        ("graphics.style", "size"),
+        ("graphics.edit", "width"),
+        ("graphics.edit", "size"),
+        ("labels.placement", "clearance"),
+        ("labels.placement", "removeDuplicates"),
+        ("labels.placement", "callout"),
+        ("layout.addElement", "barOutline"),
+        ("layout.update", "barOutline"),
+        ("layout.update", "border"),
+        ("layout.update", "extentIndicator"),
+        ("layout.addElement", "dash"),
+        ("layout.update", "dash"),
+        ("layout.addElement", "background"),
+        ("layout.addElement", "patchHeight"),
+        ("layout.addElement", "patchWidth"),
+        ("layout.update", "patchWidth"),
+        ("layout.addElement", "of"),
+        ("layer.aggregation", "radiusUnit"),
+        ("layout.addElement", "lineWidth"),
+    ] {
+        let text = entry(cmd, key);
+        assert!(text.contains("1/96 inch"), "{cmd} {key}: {text:?}");
+    }
+    for named in [
+        r#""dash"?: [points (1/96 inch)"#,
+        r#""size"?: points (1/96 inch; a marker's size"#,
+        r#""interval"?: points (1/96 inch;"#,
+        r#""offsetAlong"?: points (1/96 inch;"#,
+        r#""averageAngle"?: points (1/96 inch;"#,
+        r#""startWidth"?: points (1/96 inch;"#,
+        r#""endWidth"?: points (1/96 inch;"#,
+        r#""headLength"?: points (1/96 inch;"#,
+        r#""headThickness"?: points (1/96 inch;"#,
+    ] {
+        assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
+    let fills = entry("layer.fillLayers", "fills");
+    for named in [
+        r#""spacing"?: points (1/96 inch)"#,
+        r#""width"?: a hatch line's width in points of 1/96 inch"#,
+        r#""offset"?: points (1/96 inch)"#,
+        r#""size"?: a marker's size in points of 1/96 inch"#,
+        r#""outlineWidth"?: points (1/96 inch)"#,
+        r#""displacement"?: [across, down] points (1/96 inch)"#,
+        r#""distance"?: points|null (1/96 inch;"#,
+    ] {
+        assert!(fills.contains(named), "{named} in {fills:?}");
     }
 }
 
@@ -7949,6 +8028,98 @@ fn terrain_is_set_from_a_dem_or_tiles() {
 }
 
 #[test]
+fn terrain_exaggeration_clamp_gives_a_notice() {
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let max = rustgis_map::view::MAX_EXAGGERATION;
+
+    // Turning terrain on with an exaggeration above the limit clamps it and says what was given,
+    // the range and what is drawn (#4507).
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"layer": dem, "exaggeration": 45})).unwrap();
+    assert_eq!(v["exaggeration"], max);
+    let clamped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("exaggeration")).collect();
+    assert_eq!(clamped.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(
+        clamped[0].text.contains("45")
+            && clamped[0].text.contains(&format!("0 to {max}"))
+            && clamped[0].text.contains(&format!("drawn at {max}")),
+        "{}",
+        clamped[0].text
+    );
+
+    // Clean cases within 0..=MAX_EXAGGERATION (including both bounds and -0.0) give no notice.
+    for (params, expected) in [
+        (json!({"exaggeration": max}), max),
+        (json!({"exaggeration": 1.5}), 1.5),
+        (json!({"exaggeration": 0}), 0.0),
+        (json!({"exaggeration": -0.0}), 0.0),
+    ] {
+        let mark = s.notice_mark();
+        let v = s.run("map.terrain", &params).unwrap();
+        assert_eq!(v["exaggeration"], expected, "params={params}");
+        assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
+    }
+
+    // Null or omitted exaggeration keeps whatever was set and gives no notice.
+    for params in [json!({"exaggeration": null}), json!({})] {
+        s.run("map.terrain", &json!({"exaggeration": 2.5})).unwrap();
+        let mark = s.notice_mark();
+        let v = s.run("map.terrain", &params).unwrap();
+        assert_eq!(v["exaggeration"], 2.5, "params={params}");
+        assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
+    }
+
+    // Above the limit on an already-on terrain gives one translatable notice.
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"exaggeration": 45})).unwrap();
+    assert_eq!(v["exaggeration"], max);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].text.contains("45")
+            && notices[0].text.contains(&format!("0 to {max}"))
+            && notices[0].text.contains(&format!("drawn at {max}")),
+        "{}",
+        notices[0].text
+    );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("above the most") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
+
+    // Below 0 clamps to 0 and gives one translatable notice naming the given value, the range and 0.
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"exaggeration": -3})).unwrap();
+    assert_eq!(v["exaggeration"], 0.0);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].text.contains("-3") && notices[0].text.contains(&format!("0 to {max}")) && notices[0].text.contains("drawn at 0"),
+        "{}",
+        notices[0].text
+    );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("below the least") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
+
+    // A refused call does not emit a clamp notice.
+    let mark = s.notice_mark();
+    assert!(s.run("map.terrain", &json!({"layer": "Nowhere", "exaggeration": 45})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("exaggeration")), "{:?}", s.notices_since(mark));
+
+    s.run("map.terrain", &json!({"off": true})).unwrap();
+    s.active_layer = s.map().layer_by_name("Countries").map(|l| l.id);
+    let mark = s.notice_mark();
+    assert!(s.run("map.terrain", &json!({"exaggeration": 45})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("exaggeration")), "{:?}", s.notices_since(mark));
+}
+
+#[test]
 fn symbology_classes_follow_the_definition_query() {
     let mut s = world();
     s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "continent = 'Europe'"})).unwrap();
@@ -8064,6 +8235,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        stroke_repairs: Default::default(),
         levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
@@ -8394,6 +8566,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
@@ -8443,6 +8616,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -8504,6 +8678,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -8592,6 +8767,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -8666,6 +8842,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -16130,6 +16307,34 @@ fn view_of(s: &mut Session, e: rustgis_geom::Extent) -> crate::render::View {
     crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false }
 }
 
+/// Select By Attributes on a layer read in place tried the clause on the part read for the view
+/// only, and says so, instead of "0 features selected" alone (#4498).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn select_by_attributes_on_a_streamed_layer_says_how_much_it_searched() {
+    let path = grid_fgb("bysearched", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // Nothing is read yet: the clause saw no feature.
+    let mark = s.notice_mark();
+    let r = s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    assert_eq!(r, json!({"selected": 0, "matched": 0}));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let first = said;
+    // A corner in view: the count of those read is said.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 20.0, 20.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read = s.map().layers[0].dataset.features.len();
+    assert!(read > 0 && read < 2500, "{read}");
+    let mark = s.notice_mark();
+    s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    // Removed before the checks, so a failure leaves no file.
+    let _ = std::fs::remove_file(path);
+    assert!(first.iter().any(|m| m.starts_with("Only the 0 of the layer's 2500 features read for the view were searched")), "{first:?}");
+    assert!(said.iter().any(|m| m.starts_with(&format!("Only the {read} of the layer's 2500 features"))), "{said:?}");
+}
+
 #[test]
 fn a_refused_edit_of_a_streamed_layer_says_why() {
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
@@ -18679,7 +18884,7 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "drawingInfo": drawing})
         .to_string()
     };
-    let schools = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "style": "esriSMSSquare", "color": [230, 0, 0, 255], "size": 10,
+    let schools = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "style": "esriSMSSquare", "color": [230, 0, 0, 255], "size": 12,
         "outline": {"color": [0, 0, 0, 255], "width": 1}}, "visualVariables": [{"type": "sizeInfo", "field": "OBJECTID"}]}, "transparency": 25});
     let server = Server::new(vec![
         Route::new(&layer(0), &described(schools)),
@@ -18696,15 +18901,14 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
     s.run("service.add", &json!({"url": url, "layer": "Schools", "text": service})).unwrap();
     let schools = s.map().layer_by_name("Schools").unwrap();
     let rustgis_map::Renderer::Single(sym) = schools.renderer else { panic!("{:?}", schools.renderer) };
-    assert_eq!((sym.marker, sym.fill, sym.size), (rustgis_map::symbology::Marker::Square, rustgis_map::Rgba::rgb(230, 0, 0), 10.0));
+    // 12 ArcGIS points (1/72 inch) are 16 of RustGIS's (1/96 inch), as ArcGIS draws it (#4456).
+    assert_eq!((sym.marker, sym.fill, sym.size), (rustgis_map::symbology::Marker::Square, rustgis_map::Rgba::rgb(230, 0, 0), 16.0));
+    assert_eq!(sym.stroke_width, (96.0 / 72.0) as f32);
     assert_eq!(schools.transparency, 25.0);
-    let texts: Vec<_> = s.notices.iter().map(|n| n.text.as_str()).collect();
-    assert!(
-        texts.contains(
-            &"Schools: the service's symbology came in, except: sizes, colours or rotations by value (visual variables), left out"
-        ),
-        "{texts:?}"
-    );
+    // What it draws otherwise is a loss, coded, so that a strict run, Python and MCP see it.
+    let said = "Schools: the service's symbology came in, except: sizes, colours or rotations by value (visual variables), left out";
+    let notice = s.notices.iter().find(|n| n.text == said);
+    assert_eq!(notice.and_then(|n| n.loss()), Some(rustgis_data::loss::LossCode::ApproximatedServiceStyle), "{:?}", s.notices);
     s.run("service.add", &json!({"url": url, "layer": "Plain", "text": service})).unwrap();
     let plain = s.map().layer_by_name("Plain").unwrap();
     let rustgis_map::Renderer::Single(sym) = &plain.renderer else { panic!("{:?}", plain.renderer) };
@@ -18713,9 +18917,11 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
     s.run("service.add", &json!({"url": url, "layer": "Broken", "text": service})).unwrap();
     let broken = s.map().layer_by_name("Broken").unwrap();
     assert!(matches!(&broken.renderer, rustgis_map::Renderer::Single(_)), "{:?}", broken.renderer);
-    let texts: Vec<_> = s.notices.iter().map(|n| n.text.as_str()).filter(|t| t.starts_with("Broken")).collect();
     let (failed, drawn) = ("Broken: its service's symbology, which RustGIS couldn't read (", "), drawn with RustGIS's single symbol");
-    assert!(texts.iter().any(|t| t.starts_with(failed) && t.contains("404") && t.ends_with(drawn)), "{texts:?}");
+    let unread = s.notices.iter().find(|n| n.text.starts_with(failed) && n.text.contains("404") && n.text.ends_with(drawn));
+    // All of it left out: the coded loss a part left out is (#4456); "Plain", whose description
+    // gives no symbology, has none (above).
+    assert_eq!(unread.and_then(|n| n.loss()), Some(rustgis_data::loss::LossCode::ApproximatedServiceStyle), "{:?}", s.notices);
 }
 
 /// An ArcGIS service's picture markers draw their images, checked as `layer.marker` checks one:
@@ -18752,7 +18958,7 @@ fn an_arcgis_services_picture_markers_draw_their_images() {
     let [(_, school), (_, stop), (_, park)] = classes.as_slice() else { panic!("{classes:?}") };
     assert!(matches!(school.marker, Marker::Picture(p) if p.base64() == png), "{school:?}");
     assert!(matches!(park.marker, Marker::Picture(p) if p.base64() == svg && rustgis_render::picture_marker_draws(p)), "{park:?}");
-    assert_eq!((school.size, stop.marker), (12.0, Marker::Circle));
+    assert_eq!((school.size, stop.marker), (16.0, Marker::Circle));
     let texts: Vec<_> = s.notices.iter().map(|n| n.text.as_str()).collect();
     let said = "Places: the service's symbology came in, except: picture markers whose image isn't a PNG, JPEG or SVG RustGIS reads, drawn as circles";
     assert!(texts.contains(&said), "{texts:?}");
@@ -46170,6 +46376,55 @@ fn database_project(dsn: &str, layers: usize, before: usize) -> String {
     serde_json::to_string(&s.project).unwrap()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connections_open_read_has_its_own_passwords() {
+    if isolate_process_test("tests::connections_open_read_has_its_own_passwords") {
+        return;
+    }
+    use rustgis_data::source::duckdb;
+    for activated in [true, false] {
+        let server = HeldPostgres::start(1);
+        let address = server.dsn();
+        let (duckdb::Database::Postgres(dsn), _) = duckdb::Database::parse_secret(&address) else {
+            panic!("expected a PostgreSQL address");
+        };
+        let path = temp_path(&format!("rustgis-open-logins-{}-{}.rgis", std::process::id(), server.port));
+        std::fs::write(&path, database_project(&address, 1, 0)).unwrap();
+        if activated {
+            duckdb::set_connection_password(&dsn, "open-project", Some("test password"));
+        } else {
+            duckdb::remember_password(&dsn, "test password");
+        }
+
+        let mut session = Session::new(Project::default());
+        // Open this layer during the read, as a session that waits for its layers would.
+        session.in_place_wait = true;
+        let ahead = crate::cmd::reads::read_ahead(&mut session, "project.open", &json!({"path":path})).unwrap();
+        let worker = std::thread::spawn(move || ahead.run(&rustgis_analysis::control::Control::new()));
+        server.wait_accepted(1);
+        let password_available = duckdb::has_password(&dsn);
+        server.let_go();
+        // Discard the read as the window would on Cancel, without landing a replacement.
+        drop(worker.join().unwrap().unwrap());
+        std::fs::remove_file(path).unwrap();
+
+        assert!(password_available, "the open project's password must be available while the read waits");
+        assert!(duckdb::has_password(&dsn), "discarding the read must leave the password available");
+        let sent = server.passwords.lock().unwrap().clone();
+        if activated {
+            assert!(sent.is_empty(), "the read must send no password from the open project's saved connections");
+        } else {
+            // A password typed for the address serves the read, as it did before it was isolated,
+            // so a session that opens its layers as it reads (the command line, Python) has them.
+            assert!(
+                !sent.is_empty() && sent.iter().all(|p| p == "test password"),
+                "the read uses the password typed for its address: {sent:?}"
+            );
+        }
+    }
+}
+
 /// Lets the window's database opens land, taking them as each frame does.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_databases(t: &mut Session) {
@@ -46672,4 +46927,164 @@ fn band_math_functions_conditions_and_other_rasters() {
             .unwrap_err()
             .contains("2 arguments")
     );
+}
+
+#[test]
+fn ordinary_error_codes_reach_command_results() {
+    use rustgis_data::error::ErrorCode;
+    let mut session = Session::new(Project::default());
+    let unknown = session.run("not-a-command", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&unknown), Some(ErrorCode::UnknownCommand));
+    let scoped = session.authorize("not-a-command", &json!({})).err().unwrap();
+    assert_eq!(ErrorCode::from_message(&scoped), Some(ErrorCode::UnknownCommand), "{scoped}");
+    assert!(scoped.contains("unknown command 'not-a-command'"));
+    let absent = session.run("layer.zoomTo", &serde_json::json!({"layer": "missing layer"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&absent), Some(ErrorCode::LayerNotFound));
+    assert!(absent.contains("missing layer"));
+    let no_selection = session.run("layer.zoomTo", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&no_selection), Some(ErrorCode::NoActiveLayer));
+    let missing_id = session.run("info.infographic", &serde_json::json!({"layer": "9999"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_id), Some(ErrorCode::LayerNotFound));
+    assert!(missing_id.contains("no layer with id 9999"));
+    let missing_raster = session.run("raster.reliefPreset", &serde_json::json!({"layer": 9999, "preset": "alpine"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_raster), Some(ErrorCode::LayerNotFound));
+}
+
+#[test]
+fn selection_condition_codes_distinguish_absence_from_wrong_type() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = Session::new(Project::default());
+    for command in ["raster.info", "layer.noFill", "layer.restoreFill"] {
+        for active in [None, Some(u32::MAX)] {
+            s.active_layer = active;
+            let error = s.run(command, &json!({})).unwrap_err();
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::NoActiveLayer), "{command}: {error}");
+        }
+        let error = s.run(command, &json!({"layer": "missing"})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::LayerNotFound), "{error}");
+    }
+    let points =
+        s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("points", rustgis_data::GeometryType::Point, vec![])));
+    for command in ["raster.info", "layer.noFill"] {
+        s.active_layer = Some(points);
+        let active_error = s.run(command, &json!({})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&active_error), None, "{active_error}");
+        s.active_layer = None;
+        for layer in [json!("points"), json!(["points"])] {
+            let error = s.run(command, &json!({"layer": layer})).unwrap_err();
+            assert_eq!(error, active_error);
+        }
+    }
+    // A refused shape conversion resolves the target inside its preview before reporting
+    // the editing condition. The preview uses its actual numeric layer-id representation.
+    s.map_mut().editing.settings.enabled = false;
+    let error = s.run("edit.applyShapeConversion", &json!({"preview": {"layer": u32::MAX}, "confirm": true})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::LayerNotFound), "{error}");
+    let polygons = s
+        .map_mut()
+        .add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("polygons", rustgis_data::GeometryType::Polygon, vec![])));
+    s.active_layer = None;
+    s.run("layer.noFill", &json!({"layer": polygons})).unwrap();
+
+    let mut s = with_raster();
+    let raster = s.active_layer.unwrap();
+    s.active_layer = None;
+    s.run("raster.info", &json!({"layer": raster})).unwrap();
+    s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data = None;
+    let error = s.run("raster.info", &json!({"layer": raster})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+    assert!(error.contains("couldn't be read"), "{error}");
+}
+
+#[test]
+fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
+    use rustgis_data::error::ErrorCode;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-file-error-codes-{}-{nanos}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut session = Session::new(Project::default());
+    for (command, file, stream) in [
+        ("layer.addData", "missing.geojson", false),
+        ("layer.addData", "streamed-missing.geojson", true),
+        ("info.fileLayers", "missing.gpx", false),
+        ("info.fileColumns", "missing.csv", false),
+    ] {
+        let path = dir.0.join(file);
+        session.diagnostics.clear();
+        let mut params = json!({"path": path});
+        if stream {
+            params["stream"] = json!(true);
+        }
+        let error = session.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
+        assert!(error.contains(file), "{error}");
+        assert!(session.map().layers.is_empty());
+        let records = session.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), Some(ErrorCode::FileNotFound));
+        assert!(record.message.contains(file));
+    }
+    let directory = session.run("info.fileColumns", &json!({"path": dir.0})).unwrap_err();
+    assert!(directory.contains("not a regular file"), "{directory}");
+    assert_eq!(ErrorCode::from_message(&directory), None);
+}
+
+#[test]
+fn parameter_error_codes_reach_command_results() {
+    use rustgis_data::error::ErrorCode::{self, InvalidParameter, MissingParameter};
+    let mut session = Session::new(Project::default());
+    let map_name = session.map().name.clone();
+    // Trace: Session::run -> project::{log, export_log, log_commands}; no filesystem
+    // work is reached by these export refusals. Detail remains unchanged after the code.
+    for (command, params, code, detail) in [
+        ("project.exportLog", json!({}), MissingParameter, "path is required"),
+        ("project.exportLog", json!({"path": 7}), InvalidParameter, "path is required"),
+        ("project.exportLog", json!({"path": null}), InvalidParameter, "path is required"),
+        (
+            "project.exportLog",
+            json!({"path": "log.csv", "format": "jsonl"}),
+            InvalidParameter,
+            "format jsonl doesn't match the path's .csv",
+        ),
+        ("project.exportLog", json!({"path": "log", "format": "xml"}), InvalidParameter, "format is csv or jsonl"),
+        ("project.exportLog", json!({"path": "log"}), InvalidParameter, "give a .csv or .jsonl path, or a format (csv or jsonl)"),
+        ("project.log", json!({"since": -1}), InvalidParameter, "since must be a number, 0 or more"),
+        ("project.log", json!({"until": "tomorrow"}), InvalidParameter, "until must be a number, 0 or more"),
+        ("project.log", json!({"command": []}), InvalidParameter, "command must be a command id, or the start of one"),
+        ("project.log", json!({"failed": "true"}), InvalidParameter, "failed must be true or false"),
+        ("project.log", json!({"limit": 1.5}), InvalidParameter, "limit must be a whole number, 1 or more"),
+        ("project.logCommands", json!({"on": "true"}), InvalidParameter, "on must be true or false"),
+        // Shared helpers: project::rename -> within; navigate's map.move -> move_item;
+        // navigate::basemap -> opaque_color. Both colour refusal branches are exercised.
+        (
+            "project.rename",
+            json!({"name": "x".repeat(201)}),
+            InvalidParameter,
+            "name is 201 characters: a project's name takes at most 200",
+        ),
+        ("map.move", json!({"name": map_name}), MissingParameter, "to is required (an index)"),
+        ("map.move", json!({"name": map_name, "to": -1}), InvalidParameter, "to is required (an index)"),
+        (
+            "map.basemap",
+            json!({"name": "none", "color": "#ffffff80"}),
+            InvalidParameter,
+            "color must be \"#RRGGBB\" (opaque), not '#ffffff80'",
+        ),
+        ("map.basemap", json!({"name": "none", "color": 1}), InvalidParameter, "color must be \"#RRGGBB\" or null"),
+    ] {
+        let error = session.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(code), "{command}: {error}");
+        assert_eq!(error, code.message(detail), "{command}");
+    }
+    assert!(session.run("project.log", &json!({"since": null, "limit": 1})).is_ok());
+    assert!(session.run("project.logCommands", &json!({"on": false})).is_ok());
+    assert!(session.run("map.move", &json!({"name": map_name, "to": "0"})).is_ok());
+    assert!(session.run("map.basemap", &json!({"name": "none", "color": null})).is_ok());
 }

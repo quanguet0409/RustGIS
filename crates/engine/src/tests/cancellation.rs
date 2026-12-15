@@ -178,6 +178,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
         ("source.publish", json!({"layer": "towns"})),
         ("offline.package", json!({"path": out("crew.rgisfield")})),
+        ("project.save", json!({"path": out("saved.rgis")})),
+        ("project.saveAs", json!({"path": out("saved-as.rgis")})),
     ];
     // Background exports that aren't run here, and why.
     let exempt = [
@@ -499,6 +501,15 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         <LayoutItem type="65641" labelText="Sheet" position="10,10,mm" size="100,10,mm"/></Layout></Layouts></qgis>"#;
     std::fs::write(out("import.qgs"), project).unwrap();
     read(&s, "project.importQgis", &json!({"path": out("import.qgs")}));
+    // A project file: read and parsed on that queue, Cancel looked at between the file's chunks
+    // and a layer's rows; the project it replaces stays until it lands.
+    {
+        let mut saved = Session::new(Project::new("Saved"));
+        saved.map_mut().layers.clear();
+        saved.run("layer.addDataText", &json!({"fileName": "place.geojson", "text": place.to_string()})).unwrap();
+        saved.project.save(std::path::Path::new(&out("open.rgis"))).unwrap();
+    }
+    read(&s, "project.open", &json!({"path": out("open.rgis")}));
 
     s.run("layer.addDataText", &json!({"fileName": "calc.csv", "text": "n,day\n1,01/02/2024\n2,02/03/2024\n"})).unwrap();
     s.run("edit.enable", &json!({"on": true})).unwrap();
@@ -935,12 +946,25 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             assert!(&contents(&s.project) == expected, "{what}: retry after commit changed completion");
             assert!(&comparable(files()) == complete_files, "{what}: retry after commit left incomplete files");
         }
+        // An open starts the history of the project it opens: the fixture's steps are gone, once it
+        // ran or was retried after Cancel (which kept them, checked above). Undo can't take an open
+        // back, so it isn't tried.
+        if command == "project.open" {
+            assert_eq!(s.undo_depth(), 0, "{what}: the replaced project's history was kept");
+            restore(dir, &before_files);
+            fresh_bases();
+            if !control.is_cancelled() {
+                return;
+            }
+            continue;
+        }
         // Retry directly on the cancelled session before doing anything that could reset it.
         // Then exercise Undo/Redo: an added step restores the pre-command map. A publication's
-        // sync record follows its external file and deliberately isn't undone (publish.rs).
+        // sync record follows its external file and deliberately isn't undone (publish.rs), and
+        // Save As names the project after its file, as a save, not an edit.
         let completed = contents(&s.project);
         let added_step = s.undo_depth() > depth;
-        if completed != before && command != "source.publish" {
+        if completed != before && !matches!(command, "source.publish" | "project.saveAs") {
             assert!(added_step, "{what}: changed the project without an undo step");
         }
         assert!(s.undo(), "{what}: lost Undo");

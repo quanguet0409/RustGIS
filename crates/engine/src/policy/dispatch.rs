@@ -304,7 +304,8 @@ impl Session {
         };
         // A project's import makes a map of its own: the user's own lands whichever map is shown by
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
-        let project_wide = command == "project.importQgis" && owner.native_tool_owner();
+        // An open replaces every map, so it lands whichever map is shown by then too.
+        let project_wide = matches!(command, "project.importQgis" | "project.open") && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
                 s.command_epilogue(command, &params, |s| {
@@ -338,7 +339,9 @@ impl Session {
                         if let Some(target) = landing_layer {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
-                            let spec = s.registry.get(command).ok_or("no such command")?;
+                            let spec = s.registry.get(command).ok_or_else(|| {
+                                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{command}'"))
+                            })?;
                             let label = spec.label;
                             if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
@@ -397,7 +400,7 @@ impl Session {
         let (blocked, table) = self.check_conditions(spec, params);
         self.active_layer = active;
         if let Some(why) = blocked.unwrap_or(Some("unavailable")) {
-            return Err(format!("{}: {why}", spec.label));
+            return Err(self.condition_error(spec, params, why));
         }
         let target = match crate::cmd::surface::prepared_target(self.read_ahead.as_ref())? {
             Some(target) => target,
@@ -1134,7 +1137,7 @@ impl Session {
         let enabled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.enabled)(self))).unwrap_or(Some("unavailable"));
         self.active_layer = active;
         if let Some(why) = enabled {
-            return Err(format!("{}: {why}", spec.label));
+            return Err(self.condition_error(&spec, &params, why));
         }
         if let Some(error) = self.streamed_edit(spec.id, spec.mutates, spec.label, named.or(active)) {
             return Err(error);

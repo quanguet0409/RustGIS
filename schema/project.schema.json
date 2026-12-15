@@ -1280,6 +1280,7 @@
           "graticule-color",
           "raster-shared-files",
           "ascii-grid-crs",
+          "geotiff-crs",
           "layout-element-ink",
           "layout-element-wrap",
           "layout-text-block",
@@ -1338,6 +1339,7 @@
           "layout-legend-nested-sizes",
           "layout-extent-indicators",
           "layout-extent-numbers",
+          "layout-map-graticule",
           "layout-extent-fill",
           "layout-frame-layer-shape",
           "layout-legend-order",
@@ -1365,6 +1367,7 @@
           "unique-keep-order",
           "classes-switched-off",
           "fill-levels",
+          "line-arrows",
           "tile-resampling",
           "layout-page-color",
           "layout-day-first-date",
@@ -1398,7 +1401,8 @@
           "raster-class-style",
           "raster-classify-manual",
           "layout-element-shadow",
-          "layout-ellipse-shadow"
+          "layout-ellipse-shadow",
+          "keyframe-turn"
         ],
         "type": "string"
       },
@@ -1490,6 +1494,7 @@
     "graticule-color",
     "raster-shared-files",
     "ascii-grid-crs",
+    "geotiff-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -1548,6 +1553,7 @@
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
+    "layout-map-graticule",
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-legend-order",
@@ -1575,6 +1581,7 @@
     "unique-keep-order",
     "classes-switched-off",
     "fill-levels",
+    "line-arrows",
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -1608,7 +1615,8 @@
     "raster-class-style",
     "raster-classify-manual",
     "layout-element-shadow",
-    "layout-ellipse-shadow"
+    "layout-ellipse-shadow",
+    "keyframe-turn"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

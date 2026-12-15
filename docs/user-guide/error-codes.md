@@ -1,0 +1,74 @@
+# Error codes
+
+Ordinary errors stop an operation. Each coded error keeps its diagnostic details and starts
+with a stable identifier in brackets. The identifier is never translated, renamed or reused.
+Use `rustgis-cli explain CODE` for the same explanation offline.
+
+These are separate from [loss codes](loss-codes.md): they do not use `--allow` or turn into
+Python data-loss warnings. Not every ordinary error has a code yet.
+
+### `error.unknown-command` { #error.unknown-command }
+
+The command identifier is not registered in this RustGIS session.
+
+**What to do:** Check the command identifier in Command Search or in the list returned by rustgis-cli commands.
+
+### `error.layer-not-found` { #error.layer-not-found }
+
+The requested layer is not in the current map.
+
+**What to do:** Check the layer name or id in the current map. Reopen the source or select a layer that still exists.
+
+### `error.no-active-layer` { #error.no-active-layer }
+
+The command needs a layer, but no existing layer is selected.
+
+**What to do:** Select a layer in the Layers pane, or give the command a layer name or id.
+
+### `error.file-not-found` { #error.file-not-found }
+
+A requested file, folder or program could not be found.
+
+**What to do:** Check the path and whether the file was moved or removed. Restore it or choose an existing path.
+
+### `error.permission-denied` { #error.permission-denied }
+
+The operating system refused access to a file or folder.
+
+**What to do:** Check the file and folder permissions, or choose a location you can read or write.
+
+### `error.storage-full` { #error.storage-full }
+
+A write failed because the disk was full or its storage quota was used up.
+
+**What to do:** Free space or quota, or save to another disk. Check the result before relying on an incomplete output.
+
+### `error.read-only` { #error.read-only }
+
+A write targeted a read-only disk or folder.
+
+**What to do:** Choose a writable location, or make the intended disk or folder writable before retrying.
+
+### `error.file-too-large` { #error.file-too-large }
+
+A file exceeded the size the operating system or filesystem permits.
+
+**What to do:** Write the output in smaller pieces, or choose a filesystem that supports larger files.
+
+### `error.out-of-memory` { #error.out-of-memory }
+
+The operating system reported that an allocation could not be satisfied.
+
+**What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
+
+### `error.missing-parameter` { #error.missing-parameter }
+
+A required command parameter was not supplied.
+
+**What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
+
+### `error.invalid-parameter` { #error.invalid-parameter }
+
+A supplied command parameter has an unsupported type, value or size.
+
+**What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.

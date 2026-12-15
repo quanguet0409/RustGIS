@@ -112,9 +112,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     will be, a globe, an inset, an inset and a globe, or none), the north arrow (auto, always or
     none) and its style, the legend or not and its title, the colorbar, the scale bar with its units
     and style, and the frame
-    grid or not (without it the default reference leaves the graticule out; the map's own graticule
-    is still drawn when on). **Advanced**, closed at first, holds the finer settings, its header
-    counting those changed: the legend always on a box, its context layers listed, its columns
+    grid or not (without it the default reference leaves the graticule out), and, apart from it,
+    **Map graticule**, the map's own graticule where the map view has it on.
+    **Advanced**, closed at first, holds the finer settings, its header counting those
+    changed: the legend always on a box, its context layers listed, its columns
     (Auto, or 1 to 6) and the layers ticked to be left out of it (every layer of that name, in a
     list that scrolls), whether the map may be veiled for the legend's room, and the decimal mark. A
     choice the sheet can't use is off and isn't sent. The
@@ -412,8 +413,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and 2:1 (a scale of 1:0.5).
   A frame can be turned and tilted like the map view: a new frame, or one matched to the view,
   takes the view's bearing and pitch, and **Bearing** and **Pitch** in its properties (or
-  `layout.update` with `bearing` and `pitch`) set them. Its north arrows turn with it. **Grid** draws a labelled graticule over a frame; **Section Lines** draws the traces of cross-sections; **Extent Indicator** outlines another frame's
-  extent (an overview map).
+  `layout.update` with `bearing` and `pitch`) set them. A frame draws the map's own graticule
+  where the map view has it on; untick **Map graticule** in its properties to leave it out of the
+  frame, the map view keeping it (`"mapGraticule": false` on `layout.addFrame` or
+  `layout.update`, and on `layout.publication` for every frame of the sheet). Its north arrows turn
+  with it. **Grid** draws a labelled graticule over a frame; **Section Lines** draws the traces of
+  cross-sections; **Extent Indicator** outlines another frame's extent (an overview map).
 - **Frame borders**: the **Border** section of a frame's properties sets the line drawn round it,
   along its shape for a round or polygon frame: its **Color** and **Line width** (dark grey and
   0.8 pt to begin with, up to 20 pt). The line is centred on the frame's edge, as a rectangle's
@@ -649,10 +654,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   older RustGIS, and a layout file (`.rgislayout`) with such a bar lists them in its header, so an
   older RustGIS refuses it as well. A legend's
   parts:
-  - **What a legend lists**: what its frame draws: only layers with a feature at the frame's
-    scale (through their definition query, display filters and scale range) and, for Unique
+  - **What a legend lists**: what its frame draws: only layers with a feature in the frame at
+    its scale (through their definition query, display filters and scale range) and, for Unique
     Values, only the classes those features have, with `<all other values>` only when some
-    feature falls in it and its symbol is not fully transparent. Graduated Colors and
+    feature falls in it and its symbol is not fully transparent. A feature counts when its shape
+    meets the ground the frame shows, its box at its centre, scale, size and rotation, so each
+    page of a map series lists its own classes and a frame zoomed in on part of a layer lists
+    that part's. A frame shaped as a circle, an ellipse, a polygon or a layer's shapes, one on
+    the globe that shows the edge of the Earth, or one across the antimeridian or past the edge
+    of the world counts every feature at its scale. A raster drawn
+    by classes is listed when its extent meets the frame, with the classes it holds anywhere.
+    Graduated Colors and
     Proportional Symbols list their classes as they are (they are taken from the kept features
     when the symbology is applied). A layer that draws nothing there, such as an empty one, is
     left out, in layouts saved before this too. Tick **All classes** in its properties
@@ -801,8 +813,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `Highway (12)`: those the layer's definition query, display filters and time window keep (the
     page's in a map series), wherever the frame looks. A class with none shows `(0)` where every
     class is listed. A layer read in place from a Shapefile, GeoPackage, FlatGeobuf or GeoParquet
-    file on this computer is counted by reading the whole file each time the page is drawn; with
-    the classes limited to what the frame draws, it then lists those of the whole file. Rasters,
+    file on this computer is counted by reading the whole file each time the page is drawn. With
+    the classes limited to what the frame draws, the legend lists those, numbered with the
+    features of the whole layer; a file that can't be read a part at a time lists every class
+    it counts there. Rasters,
     web layers, size and diagram rows, layers read from a database, over the web or a view at a
     time from other files, and Unique Values by an expression over too many features and classes
     show no number.

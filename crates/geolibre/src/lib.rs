@@ -154,6 +154,8 @@ const MAX_OUTPUT_NAME: usize = 200;
 const CALCULATOR: &str = "raster_calculator";
 /// GeoLibre's Define Projection for vector layers, which RustGIS refuses ([`prepare_with`]).
 const ASSIGN_PROJECTION_VECTOR: &str = "assign_projection_vector";
+/// Reproject Vector's id: never refused for data too wide for one UTM zone ([`staging_note`]).
+const REPROJECT_VECTOR: &str = "reproject_vector";
 /// How the Raster Calculator's inputs meet its expression, added to the `inputs` field's help.
 const CALCULATOR_INPUTS_HELP: &str = "Each name quoted in the expression is the name of one of these layers (or a file's path, file name or name without extension), and is read from that input whatever the order here. With only files listed and no quoted name matching any of them, the k-th quoted name is the k-th file.";
 
@@ -489,16 +491,19 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
 }
 
 /// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no
-/// raster input, `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude): the UTM
-/// zone, and, when the data reach far enough from its central meridian that lengths there come out
-/// more than [`STAGING_SCALE_WARN`] too large, by how much at most (#4195). A tool measuring on the
-/// plane measures in the zone, so a feature far from its meridian is measured too large, by the
-/// zone's scale there; RustGIS can't tell which tools do. Longitude/latitude is said for data too
-/// wide for one zone; nothing for no data. The warning is a loss
-/// ([`LossCode::ApproximatedStagingScale`]); the rest are plain notes.
-fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
+/// raster input, `crs` (converted to by `tf`), or why it is refused (#4195); `e` is the extent of
+/// what is staged (longitude/latitude). A tool measuring on the plane measures in the zone, so a
+/// feature far from its meridian is measured too large, by the zone's scale there; RustGIS can't
+/// tell which tools do.
+///
+/// - The UTM zone; and when the data reach far enough from its central meridian that lengths there
+///   come out more than [`STAGING_SCALE_LIMIT`] too large, the run is refused (`Err`), saying how
+///   far they reach, by how much, and how to proceed. `refuse` false (a tool that converts
+///   coordinates rather than measures, such as Reproject Vector) says the zone only.
+/// - Longitude/latitude for data too wide for one zone; nothing for no data.
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer, refuse: bool) -> Result<Option<Note>, String> {
     if e.is_empty() {
-        return None;
+        return Ok(None);
     }
     let code = crs.epsg();
     let zone = match code {
@@ -506,9 +511,9 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
         32701..=32760 => (code - 32700, 'S'),
         // The other system working_crs gives with no raster input.
         _ => {
-            return Some(Note::plain(
+            return Ok(Some(Note::plain(
                 "the map's vector layers are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
-            ));
+            )));
         }
     };
     let said =
@@ -529,39 +534,47 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
     let (Some(a), Some(b)) = (tf.from_lonlat(Coord::new(lon - step, lat)), tf.from_lonlat(Coord::new(lon + step, lat))) else {
         // A place the conversion refuses, such as a latitude past 90° in a file that isn't
         // longitude/latitude: the scale there is unknown, and said to be.
-        return Some(Note::plain(format!(
+        return Ok(Some(Note::plain(format!(
             "{said}; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
-        )));
+        ))));
     };
     let (semi_major, ecc2) = (rustgis_geom::body::EARTH.a, rustgis_geom::body::EARTH.e2());
     let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
     let k = (b.x - a.x).hypot(b.y - a.y) / along;
-    if k - 1.0 <= STAGING_SCALE_WARN {
-        return Some(Note::plain(said));
+    if k - 1.0 <= STAGING_SCALE_LIMIT || !refuse {
+        return Ok(Some(Note::plain(said)));
     }
     // Rounded up, as the most they come out too large.
     let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
     let east = if meridian < 0.0 { 'W' } else { 'E' };
-    Some(Note::loss(
-        LossCode::ApproximatedStagingScale,
-        format!(
-            "{said}; the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
-            (lon - meridian).abs(),
-            meridian.abs(),
-            percent(k - 1.0),
-            percent(k * k - 1.0)
-        ),
+    // The ways out that work: a layer of one zone's part is staged in that zone; a file named by its
+    // path is passed as it is, in its own system (natively only: the browser has no paths).
+    Err(format!(
+        "refused: {said}, but the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large, more than the {}% in length allowed for a GeoLibre tool other than Reproject Vector (RustGIS can't tell which tools measure). Make a layer of the part in one UTM zone (within about 6° of its central meridian) with Make Layer From Selected Features (`select.layerFromSelection`; a selection alone is staged in the zone of its whole layer) and run the tool on it, one zone at a time; or, on the desktop or command line, export the layers in one projected system that suits the whole area (an equal-area one for areas) with `share.exportLayer` and \"crs\", and run the tool on the exported files by their paths, which are passed in their own system",
+        (lon - meridian).abs(),
+        meridian.abs(),
+        percent(k - 1.0),
+        percent(k * k - 1.0),
+        STAGING_SCALE_LIMIT * 100.0
     ))
 }
 
-/// How much too large, as a fraction, lengths measured in a UTM zone may come out before a run
-/// says so ([`staging_note`]): areas about twice that. Reached about 6° from the meridian at the
-/// equator, farther at higher latitudes (6.4° at 22°, 8.4° at 45°).
-const STAGING_SCALE_WARN: f64 = 0.005;
+/// How much too large, as a fraction, lengths measured in a UTM zone RustGIS picked may come out
+/// before a run is refused ([`staging_note`]): areas about twice that. Reached about 6° from the
+/// meridian at the equator, farther at higher latitudes (6.4° at 22°, 8.4° at 45°), so data in one
+/// zone always pass. At 22°N areas grow 0.9% at 6° from the meridian, 3.8% at 12°, 11% at 20°.
+const STAGING_SCALE_LIMIT: f64 = 0.005;
+
+/// Different input names can resolve to one dataset. Count its fields once per run.
+#[derive(Default)]
+struct InputFields {
+    counted: std::collections::HashSet<*const Dataset>,
+    changes: rustgis_data::io::FieldRenames,
+}
 
 /// A vector layer (its selection, if any) as GeoJSON in `crs`, and how many features' geometry
 /// couldn't be converted (they're written without geometry).
-fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Result<(Vec<u8>, usize), String> {
+fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer, fields: &mut InputFields) -> Result<(Vec<u8>, usize), String> {
     let mut out = ds.clone();
     if !rows.is_empty() {
         out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
@@ -571,6 +584,9 @@ fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Res
     // sort (#4196); a nested write, so the tool's own progress isn't counted on.
     let mut bytes = Vec::new();
     rustgis_data::progress::without_counting(|| rustgis_data::io::write_geojson(&out, &mut bytes)).map_err(|e| e.to_string())?;
+    if !out.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
+        fields.changes.add_geojson(&out);
+    }
     if crs != Crs::LonLat {
         // The legacy GeoJSON 2008 `crs` member, which the suite's reader honours: first, after the
         // `{` the collection opens with.
@@ -676,7 +692,14 @@ fn as_table(ds: &Dataset, data: Data) -> bool {
 }
 
 /// Stages one input (a layer by name, or a file path) for `job`.
-fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &mut Job) -> Result<FileRef, String> {
+fn stage(
+    inputs: &dyn Inputs,
+    value: &str,
+    data: Data,
+    tf: &Transformer,
+    job: &mut Job,
+    fields: &mut InputFields,
+) -> Result<FileRef, String> {
     // A raster layer holds no features, so an input that takes features, text or a value (vector
     // data, a table, a point cloud, a text file, JSON, a number or true/false) refuses it: it would
     // be staged as an image, or as an empty table when its pixels aren't read (#4242). Raster,
@@ -729,7 +752,7 @@ fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &m
             let text = rustgis_data::io::to_csv(ds).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
-        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), job.crs, tf)?;
+        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), job.crs, tf, fields)?;
         if lost > 0 {
             job.notes.push(Note::loss(
                 LossCode::DroppedGeometry,
@@ -861,6 +884,17 @@ fn table_as_geojson(id: &str, name: &str) -> bool {
     )
 }
 
+/// CSV outputs the 1.8.3 manifest calls generic files (#4525), confirmed by that runner's
+/// manifests. Keep this keyed by tool and parameter: neither the category nor description text
+/// determines a file format. Only a `file` declaration uses it; explicit kinds still win.
+fn file_as_csv(id: &str, name: &str) -> bool {
+    matches!(
+        (id, name),
+        ("calculate_distance_band" | "band_collection_statistics" | "extract_spectra_from_image" | "storage_capacity", "output")
+            | ("presence_only_prediction", "report")
+    )
+}
+
 /// The extension an output of tool `id` is written with.
 fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
     let has_raster_input = meta.params.iter().any(|q| q.role == Role::Input && q.data == Data::Raster);
@@ -872,6 +906,7 @@ fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
         Data::Lidar => "las",
         Data::Text => "txt",
         Data::Json => "json",
+        Data::File if file_as_csv(id, &p.name) => "csv",
         _ if p.name.contains("html") => "html",
         _ if p.name.contains("csv") => "csv",
         _ if p.name.contains("json") => "json",
@@ -987,11 +1022,24 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // system (a UTM zone). So it would move the layer, not label it (#4193). Refused before
     // anything is staged; the built-in Define Projection labels the layer's own numbers. A file
     // named by its path is passed as it is, so its own numbers are labelled, as before.
-    if id == ASSIGN_PROJECTION_VECTOR && input_names(meta, params)?.into_iter().any(|n| inputs.dataset(n).is_some()) {
-        return Err(format!(
-            "{}: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system",
-            spec.name
-        ));
+    if id == ASSIGN_PROJECTION_VECTOR {
+        let names = input_names(meta, params)?;
+        // A raster layer is held with an empty feature dataset, so it was refused as a vector
+        // layer is, and pointed to Define Projection, which refuses rasters (#4596). It is the
+        // wrong kind of input, refused as staging refuses a raster for vector data (#4242), and
+        // Assign Projection Raster is the tool that labels a raster.
+        if let Some(raster) = names.iter().find(|n| inputs.is_raster(n)) {
+            return Err(format!(
+                "{}: '{raster}' is a raster layer, and this tool takes vector data; use Assign Projection Raster for a raster",
+                spec.name
+            ));
+        }
+        if names.into_iter().any(|n| inputs.dataset(n).is_some()) {
+            return Err(format!(
+                "{}: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system",
+                spec.name
+            ));
+        }
     }
     let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
@@ -1000,20 +1048,41 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
     let mut vector_extents = Vec::new();
+    // What is staged of each: its selection, else the whole layer. The zone is chosen around whole
+    // layers, as before; how far the data reach from its meridian is measured over what is staged.
+    let mut staged_extents = Vec::new();
     for p in meta.params.iter().filter(|p| p.role == Role::Input) {
         for n in value_of(&p.name).map(names).transpose()?.unwrap_or_default() {
             if let Some(r) = inputs.raster(n) {
                 raster_crs.push(r.raster.crs);
             } else if let Some(ds) = inputs.dataset(n).filter(|ds| !as_table(ds, p.data)) {
-                vector_extents.push(ds.lonlat_extent());
+                let whole = ds.lonlat_extent();
+                let rows = inputs.selection(n);
+                staged_extents.push(if rows.is_empty() {
+                    whole
+                } else {
+                    // A selection's box, a Cancel looked for every 256 rows: it grows with the
+                    // selection. Natively `prepare` runs in `gp.run`'s background job, under the
+                    // control this reads; in the browser (one thread) it finds none and goes on.
+                    let mut e = Extent::EMPTY;
+                    for chunk in rows.chunks(256) {
+                        rustgis_data::progress::check().map_err(|e| format!("{n}: {e}"))?;
+                        e = e.union(&ds.lonlat_extent_of(chunk.iter().filter_map(|&r| ds.features.geometry(r))));
+                    }
+                    e
+                });
+                vector_extents.push(whole);
             }
         }
     }
     let crs = working_crs(&raster_crs, &vector_extents);
     let tf = crs.transformer()?;
+    // Refused here, before anything is staged or run, on every path: `gp.run` natively and the
+    // browser's `external_start` both prepare through this. Reproject Vector converts rather than
+    // measures, so it isn't refused.
     let staging = if raster_crs.is_empty() {
-        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-        staging_note(crs, &e, &tf).map(|n| n.prefixed(spec.name))
+        let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+        staging_note(crs, &e, &tf, id != REPROJECT_VECTOR).map_err(|e| format!("{}: {e}", spec.name))?.map(|n| n.prefixed(spec.name))
     } else {
         None
     };
@@ -1032,6 +1101,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     let given = if meta.names_outputs { output_name(spec, params, &mut job.notes)? } else { None };
     let base = given.as_deref().unwrap_or(spec.name);
     let (mut renamed, mut shortened) = (Vec::new(), false);
+    let mut fields = InputFields::default();
     for p in &meta.params {
         match p.role {
             Role::Input => {
@@ -1045,7 +1115,8 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     list = order;
                     job.notes.extend(note.map(|n| Note::plain(format!("{}: {n}", spec.name))));
                 }
-                let files = list.into_iter().map(|n| stage(inputs, n, p.data, &tf, &mut job)).collect::<Result<Vec<_>, _>>()?;
+                let files =
+                    list.into_iter().map(|n| stage(inputs, n, p.data, &tf, &mut job, &mut fields)).collect::<Result<Vec<_>, _>>()?;
                 if !files.is_empty() {
                     job.args.push((p.name.clone(), Arg::Files(files)));
                 }
@@ -1083,6 +1154,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         }
     }
     // One notice per kind, with a count.
+    job.notes.extend(fields.changes.geojson_note(spec.name));
     if !renamed.is_empty() {
         job.notes.push(Note::plain(format!(
             "{}: {} output name(s) in use already, so numbered: {}",
@@ -1370,7 +1442,7 @@ fn json_string(json: &[u8], start: usize, decode: bool) -> (Option<String>, usiz
 
 /// The EPSG code a run asked its vector output to be in: Reproject Vector's `epsg` (#4164).
 fn asked_epsg(job: &Job) -> Option<u64> {
-    if job.tool != "reproject_vector" {
+    if job.tool != REPROJECT_VECTOR {
         return None;
     }
     job.args.iter().find_map(|(k, a)| match a {
@@ -1695,6 +1767,299 @@ fn text_message(bytes: &[u8], layer_name: &str, html: bool, messages: &mut Vec<S
     }
 }
 
+/// Where a staged `.csv` output changes width: the byte ranges of its blocks, each starting at
+/// its own header line, by the number of comma-separated cells of each line (quotes kept, a quoted
+/// cell may hold commas and line breaks). Blank lines belong to the block before them. A file of
+/// one width is one block, read as any CSV (#4501), as is one that comes back to a width it had
+/// (a ragged row in a table, which the reader pads or reports): only blocks of distinct widths are
+/// separate tables, and only when each has a row under its header and a later one's header is
+/// names (no cell empty or a number). A step of the progress, counted once a MiB, when Cancel is looked at too.
+fn csv_blocks(bytes: &[u8]) -> rustgis_data::Result<Vec<std::ops::Range<usize>>> {
+    let mut blocks = Vec::new();
+    let mut widths = Vec::new();
+    // The non-blank lines of each block, the last one's still counting.
+    let mut lines = vec![0usize];
+    let (mut start, mut line_start, mut width) = (0usize, 0usize, None::<usize>);
+    let (mut cells, mut quoted, mut blank) = (1usize, false, true);
+    let (mut at, mut counted) = (0usize, 0usize);
+    rustgis_data::progress::begin(bytes.len());
+    while at <= bytes.len() {
+        if at == 0 || at >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(at - counted)?;
+            counted = at;
+        }
+        let b = bytes.get(at).copied();
+        match b {
+            Some(b'"') => {
+                quoted = !quoted;
+                blank = false;
+            }
+            Some(b',') if !quoted => {
+                cells += 1;
+                blank = false;
+            }
+            Some(b'\n') | None if !quoted || b.is_none() => {
+                if !blank {
+                    match width {
+                        Some(w) if w != cells => {
+                            if widths.contains(&cells) {
+                                return Ok(std::iter::once(0..bytes.len()).collect());
+                            }
+                            widths.push(cells);
+                            blocks.push(start..line_start);
+                            lines.push(0);
+                            start = line_start;
+                            width = Some(cells);
+                        }
+                        Some(_) => {}
+                        None => {
+                            widths.push(cells);
+                            width = Some(cells);
+                        }
+                    }
+                    if let Some(n) = lines.last_mut() {
+                        *n += 1;
+                    }
+                }
+                line_start = at + 1;
+                (cells, blank) = (1, true);
+            }
+            Some(b'\r' | b' ' | b'\t') if !quoted => {}
+            Some(_) | None => blank = false,
+        }
+        at += 1;
+    }
+    blocks.push(start..bytes.len());
+    // Each table has a header and a row under it, and a later one's header is names, not a row of
+    // numbers: rows of a table that change width partway stay one table, read as any CSV is.
+    let tables = blocks
+        .iter()
+        .zip(&lines)
+        .enumerate()
+        .all(|(i, (block, &n))| n >= 2 && (i == 0 || header_like(bytes.get(block.clone()).unwrap_or_default())));
+    if blocks.len() > 1 && !tables {
+        return Ok(std::iter::once(0..bytes.len()).collect());
+    }
+    Ok(blocks)
+}
+
+/// Whether the first line of `block` reads as a header: every cell a name, none empty or a number.
+fn header_like(block: &[u8]) -> bool {
+    let (mut quoted, mut start) = (false, 0usize);
+    for at in 0..=block.len() {
+        let b = block.get(at).copied();
+        match b {
+            Some(b'"') => quoted = !quoted,
+            Some(b',' | b'\n') | None if !quoted || b.is_none() => {
+                let text = cell_text(block.get(start..at).unwrap_or_default());
+                if text.is_empty() || text.parse::<f64>().is_ok() {
+                    return false;
+                }
+                if b != Some(b',') {
+                    return true;
+                }
+                start = at + 1;
+            }
+            Some(_) | None => {}
+        }
+    }
+    true
+}
+
+/// Calls `f(line, column, range)` for each cell of a CSV, by comma, quotes kept (a quoted cell
+/// may hold commas and line breaks); `line` counts records, blank ones included. A step of the
+/// progress, counted once a MiB ([`CANCEL_EVERY`]), when Cancel is looked at too.
+fn for_each_csv_cell(bytes: &[u8], mut f: impl FnMut(usize, usize, std::ops::Range<usize>)) -> rustgis_data::Result<()> {
+    let (mut line, mut col, mut start, mut quoted, mut counted) = (0usize, 0usize, 0usize, false, 0usize);
+    rustgis_data::progress::begin(bytes.len());
+    for (at, &b) in bytes.iter().enumerate() {
+        if at == 0 || at >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(at - counted)?;
+            counted = at;
+        }
+        match b {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                f(line, col, start..at);
+                col += 1;
+                start = at + 1;
+            }
+            b'\n' if !quoted => {
+                f(line, col, start..at);
+                (line, col, start) = (line + 1, 0, at + 1);
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() {
+        f(line, col, start..bytes.len());
+    }
+    Ok(())
+}
+
+/// A CSV cell's text without the spaces and `\r` around it, nor the quotes of a quoted cell. A
+/// cell that isn't UTF-8 (Latin-1 text) is `\u{fffd}`: text, neither empty nor a number.
+fn cell_text(cell: &[u8]) -> &str {
+    let Ok(text) = std::str::from_utf8(cell) else { return "\u{fffd}" };
+    let text = text.trim_matches(|c: char| c == '\r' || c == ' ' || c == '\t');
+    text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text)
+}
+
+/// Whether a cell is a number that isn't finite, as the runner writes one (`NaN`, `inf`, `-inf`).
+fn non_finite_cell(text: &str) -> bool {
+    let word = text.strip_prefix(['+', '-']).unwrap_or(text);
+    ["nan", "inf", "infinity"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// Empties, in place, the cells of a staged CSV (or one table of it) that aren't a finite number
+/// (`NaN`, `inf`) in columns whose other cells are all numbers, and says how many: the runner
+/// writes a value it has none for that way (Generalized Linear Regression's VIF for the
+/// Intercept, #4501), and the CSV reader would read the whole column as text. 0, leaving it as it
+/// was, when there is none. The header line is left as it is. No second copy of the file is kept:
+/// each cell is moved back over the ones emptied before it. The only cell of a line is written as
+/// `""`, so the row stays. Each pass is a step of the progress,
+/// counted once a MiB, when Cancel is looked at too: stopped while counting, the file is left as it
+/// was; while emptying, it is left half-written, not to be read.
+fn non_finite_cells_emptied(bytes: &mut Vec<u8>) -> rustgis_data::Result<usize> {
+    // Per column: whether every other non-empty cell is a finite number, and whether one isn't.
+    let mut numeric: Vec<(bool, bool)> = Vec::new();
+    for_each_csv_cell(bytes, |line, col, range| {
+        if line == 0 {
+            return;
+        }
+        if numeric.len() <= col {
+            numeric.resize(col + 1, (true, false));
+        }
+        let text = cell_text(bytes.get(range).unwrap_or_default());
+        if let Some(c) = numeric.get_mut(col) {
+            if non_finite_cell(text) {
+                c.1 = true;
+            } else if !text.is_empty() && !text.parse::<f64>().is_ok_and(f64::is_finite) {
+                c.0 = false;
+            }
+        }
+    })?;
+    let emptied = |col: usize| numeric.get(col).is_some_and(|&(all, some)| all && some);
+    if !(0..numeric.len()).any(emptied) {
+        return Ok(0);
+    }
+    // Read at `read`, written back at `written` (never past it): a cell is copied as it is read,
+    // and taken back at its end when it is one to empty, but for a `\r` ending its line.
+    let (mut line, mut col, mut quoted, mut cell_at, mut written, mut counted, mut count) =
+        (0usize, 0usize, false, 0usize, 0usize, 0usize, 0usize);
+    rustgis_data::progress::begin(bytes.len());
+    let len = bytes.len();
+    for read in 0..=len {
+        if read == 0 || read >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(read - counted)?;
+            counted = read;
+        }
+        let b = bytes.get(read).copied();
+        let end = match b {
+            Some(b'"') => {
+                quoted = !quoted;
+                false
+            }
+            Some(b',' | b'\n') => !quoted,
+            Some(_) => false,
+            None => true,
+        };
+        if end {
+            if line > 0 && emptied(col) && non_finite_cell(cell_text(bytes.get(cell_at..written).unwrap_or_default())) {
+                let cr = bytes.get(cell_at..written).is_some_and(|c| c.ends_with(b"\r"));
+                written = cell_at;
+                // A line of one cell is kept as `""`, as a blank line is no row at all; the word
+                // emptied (at least three bytes) leaves room for it and a `\r`.
+                let whole_line = col == 0 && b != Some(b',');
+                for &k in [whole_line.then_some(b'"'), whole_line.then_some(b'"'), cr.then_some(b'\r')].iter().flatten() {
+                    if let Some(w) = bytes.get_mut(written) {
+                        *w = k;
+                        written += 1;
+                    }
+                }
+                count += 1;
+            }
+            if b == Some(b'\n') {
+                (line, col) = (line + 1, 0);
+            } else {
+                col += 1;
+            }
+        }
+        let Some(b) = b else { break };
+        if let Some(w) = bytes.get_mut(written) {
+            *w = b;
+        }
+        written += 1;
+        if end {
+            cell_at = written;
+        }
+    }
+    bytes.truncate(written);
+    Ok(count)
+}
+
+/// The name of a later block of a multi-table report: the output's, then the block's first header
+/// cell ("glr report term"), or its number where that cell is empty or the name is taken.
+fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken: &[String]) -> String {
+    let line = bytes.get(block.clone()).unwrap_or_default();
+    let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
+    let first = line.split(|&b| b == b',').next().unwrap_or_default();
+    let first = String::from_utf8_lossy(first);
+    let first = first.trim().trim_matches('"').trim();
+    let name = format!("{output} {first}");
+    if !first.is_empty() && !taken.contains(&name) {
+        return name;
+    }
+    (taken.len() + 1..).map(|n| format!("{output} {n}")).find(|n| !taken.contains(n)).unwrap_or(name)
+}
+
+/// What a split report says: how many tables it holds, and the ones read (one that couldn't be
+/// read says why).
+fn blocks_note(output: &str, tables: usize, read: &[String]) -> String {
+    let names: Vec<String> = read.iter().map(|n| format!("'{n}'")).collect();
+    format!("{output}: the report holds {tables} tables of different widths, each read under its own header: {}", names.join(", "))
+}
+
+/// [`load`], for a staged `.csv` output (or one table of it) first with its cells that aren't a
+/// finite number emptied in numeric columns ([`non_finite_cells_emptied`]), counted in `emptied`
+/// for the output's one notice ([`emptied_note`]). Any other output is read as it is.
+#[expect(clippy::too_many_arguments, reason = "load's arguments, and the count for the output's one notice")]
+fn load_csv_part(
+    file_name: &str,
+    bytes: &mut Vec<u8>,
+    layer_name: &str,
+    job: &Job,
+    dir: Option<&Path>,
+    messages: &mut Vec<String>,
+    losses: &mut Vec<LossMessage>,
+    emptied: &mut usize,
+) -> Option<OutputLayer> {
+    let csv = Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    if csv {
+        match non_finite_cells_emptied(bytes) {
+            Ok(n) => *emptied += n,
+            Err(e) => {
+                messages.push(format!("{layer_name}: {e}"));
+                return None;
+            }
+        }
+    }
+    load(file_name, bytes, layer_name, job, dir, messages, losses)
+}
+
+/// The one notice for an output's cells read as empty ([`load_csv_part`]), all its tables
+/// together, with the count: none when there are none.
+fn emptied_note(output: &str, emptied: usize, losses: &mut Vec<LossMessage>) {
+    if emptied == 0 {
+        return;
+    }
+    let what = if emptied == 1 { "value" } else { "values" };
+    losses.push(LossMessage {
+        code: LossCode::DroppedValue,
+        text: format!("{output}: {emptied} {what} the tool wrote as NaN or infinite in a column of numbers, read as empty"),
+    });
+}
+
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
 /// tool's structured results), `dir` the native working folder if there is one. A file's bytes
@@ -1728,10 +2093,45 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
                 p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
-        if let Some((f, bytes)) = found.and_then(|i| files.get_mut(i))
-            && let Some(l) = load(f, bytes, name, job, dir, &mut messages, &mut losses)
-        {
-            layers.push(l);
+        let Some((f, bytes)) = found.and_then(|i| files.get_mut(i)) else { continue };
+        let blocks = if Path::new(f.as_str()).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+            match csv_blocks(bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    messages.push(format!("{name}: {e}"));
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut emptied = 0;
+        if blocks.len() < 2 {
+            if let Some(l) = load_csv_part(f, bytes, name, job, dir, &mut messages, &mut losses, &mut emptied) {
+                layers.push(l);
+            }
+            emptied_note(name, emptied, &mut losses);
+            continue;
+        }
+        // A report made of tables of different widths (Generalized Linear Regression's model
+        // block, then its terms, #4501): each is read as its own table under its own header, so
+        // none loses the columns past the first's. The first keeps the output's name; the others
+        // are named after their header's first cell.
+        // The names given (each block's, read or not) and the tables read, which the note lists:
+        // one that wasn't read has said why.
+        let (mut given, mut read) = (Vec::new(), Vec::new());
+        for (i, block) in blocks.iter().enumerate() {
+            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &given) };
+            let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
+            if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
+                layers.push(l);
+                read.push(block_name.clone());
+            }
+            given.push(block_name);
+        }
+        emptied_note(name, emptied, &mut losses);
+        if !read.is_empty() {
+            messages.push(blocks_note(name, blocks.len(), &read));
         }
     }
     // Statistics and other results the tool returns rather than writes (paths of the outputs,

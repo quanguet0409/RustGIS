@@ -369,7 +369,7 @@ loss_codes! {
         "changed.field-name",
         Changed,
         "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
-        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection."
+        "Use distinct names for GeoJSON. For a GeoPackage or Shapefile, use names that are unique ignoring case. A Shapefile also limits names to 10 bytes. For CSV, use names that do not need spreadsheet protection."
     ),
     ChangedCut => (
         "changed.cut",
@@ -569,6 +569,12 @@ loss_codes! {
         "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
         "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
     ),
+    DroppedElement => (
+        "dropped.element",
+        Dropped,
+        "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
+        "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
@@ -580,6 +586,12 @@ loss_codes! {
         Approximated,
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
+    ),
+    ApproximatedServiceStyle => (
+        "approximated.service-style",
+        Approximated,
+        "A map or feature service layer's own symbology was drawn otherwise than the service draws it, or left out in part or in whole, such as a symbol size or line width past RustGIS's largest drawn at it, hatched fills or dashed outlines drawn solid, a marker's angle or offset left out, a picture marker drawn as a circle, or a description that couldn't be read, so the layer has RustGIS's single symbol.",
+        "Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",

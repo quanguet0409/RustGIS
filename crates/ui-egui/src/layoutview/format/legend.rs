@@ -4,6 +4,7 @@ use super::checklist::{Details, Mark, Pick, Row, Spec, checklist};
 use super::legend_breaks::{break_change, break_mark, one_row_change};
 use super::*;
 use crate::RustGisApp;
+use crate::points::Unit;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
@@ -193,7 +194,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         ),
     ];
     for (label, field, current, range, hover) in patch_boxes {
-        if let Some(pt) = points_row(ui, label, drag_key(field), current, range, Some(hover)) {
+        if let Some(pt) = points_row(ui, label, drag_key(field), current, range, Unit::SymbolPt, Some(hover)) {
             update(app, json!({field: pt}));
         }
     }
@@ -246,7 +247,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     }
     // Its layer names' points; the labels, title, rows and swatches follow (#2581, #4210).
     let hint = tl!("The size of the layer names. Class labels and the subtitle are drawn at 17/18 of it");
-    if let Some(pt) = points_row(ui, tl!("Text size"), drag_key("textSize"), *text_size, LAYOUT_TEXT_SIZE, Some(hint)) {
+    if let Some(pt) = points_row(ui, tl!("Text size"), drag_key("textSize"), *text_size, LAYOUT_TEXT_SIZE, Unit::TextPt, Some(hint)) {
         update(app, json!({"textSize": pt}));
     }
     // Each level of its texts over that size (#3676).
@@ -386,13 +387,14 @@ const CAPTION_WIDTH: f32 = 0.4;
 /// without one) while it's empty. What it sends is saved as any Format box's is (#3348).
 fn label_box(app: &mut RustGisApp, ui: &mut Ui, key: &DraftKey, current: &str, hint: &str, name: &str) -> Option<String> {
     let mut buf = draft(app, key, current);
+    let hint = crate::i18n::shaped(hint);
     // No limit of its own: a text too long is refused and stays here, never cut.
-    let edit = egui::TextEdit::singleline(&mut buf).id_salt("label").hint_text(hint).desired_width(f32::INFINITY);
+    let edit = egui::TextEdit::singleline(&mut buf).id_salt("label").hint_text(&hint).desired_width(f32::INFINITY);
     let r = ui.add(edit);
     // Named for its layer and class, so the boxes tell apart to a screen reader.
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
     // The hint is gone once the box holds a text.
-    let r = r.on_hover_text(hint);
+    let r = r.on_hover_text(&hint);
     if r.lost_focus() {
         return send(app, key, current, buf);
     }
@@ -488,7 +490,8 @@ pub(super) fn legend_layers(
                         // By the legend's own text for it, still naming its layer: to a screen reader,
                         // the keyboard and among equal texts.
                         let own = legend_text(&e.kind, n, None);
-                        let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
+                        let named = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
+                        let text = crate::i18n::shaped(&named);
                         let on = column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n));
                         let mark = Mark {
                             on,

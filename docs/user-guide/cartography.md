@@ -508,6 +508,39 @@ start, back from its end, on from its middle), `"averageAngle"` turns a mark at 
 the line over that stretch of it (smoother on a line of many short bends), `"rotate": false`
 keeps marks upright, and `"outline"` gives markers an outline as wide as the stroke.
 
+Line stroke widths, offsets, saved dash patterns and marker settings outside their supported ranges are brought
+into range with a `changed.repaired` loss notice. Reading a project, map, layer/group or style file
+also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
+Finite marker angles wrap to the equivalent turn without a loss notice.
+
+A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
+QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
+to an **End width** where it meets the head (with heads at both ends, its end width throughout).
+The head is **Head length** long and reaches **Head thickness** from the line on each side;
+**Heads** puts it at the line's end, its start or both, and **Drawn** draws the whole arrow or
+only its half left or right of the line's direction. With **Curved** off, an arrow runs straight
+from a part's first vertex to its last, leaving out the bends between; **Per segment** draws one
+along each segment instead, following the line.
+**Curved**, it bends along the circle through the part's first, middle and last vertex, or, per
+segment, through each two segments in turn (a last segment left alone is straight). One arrow
+per part of a closed line (its first vertex its last) isn't drawn, straight or curved, as in
+QGIS; per segment, it is. A line shorter than its heads is lengthened to hold them. The arrow
+is filled in the stroke's colour, shifted by its offset (a curved one away from its circle's
+centre, or towards it when negative), and **Outline** draws its outline as wide as the stroke.
+Lengths are in points, each from 0 to 100. By command, `"arrow"` on a stroke; what it leaves
+out takes a new QGIS arrow's (1 mm wide, a 1.5 mm head at its end, curved, per segment), and a
+key it doesn't read is said:
+
+```text
+layer.lineStrokes={"layer":"Flows","strokes":[{"color":"#1565C0","arrow":{"startWidth":2,"endWidth":6,"headLength":10,"headThickness":8,"curved":false,"perSegment":false}}]}
+layer.lineStrokes={"layer":"Ferries","strokes":[{"color":"#FFFFFF","width":0.8,"arrow":{"heads":"both","half":"left","outline":"#333333"}}]}
+```
+
+A stroke given markers and an arrow by command draws both, the arrow under the markers; on a
+point layer, which draws marks only, an arrow is kept but not drawn, and the command says so. A
+project with an arrow requires the `line-arrows` capability: an older RustGIS refuses to open it
+rather than drawing a plain line and saving it without the arrow.
+
 ### Fills
 
 A polygon layer fills with one colour by default. The **Fills** section of the Symbology pane
@@ -581,24 +614,29 @@ The new layer contains a copy of the selected features. Recreate it if the flag 
 
 RustGIS measures sizes in two kinds of point, and both are shown as "pt":
 
-- **Symbol sizes and line widths** (marker sizes, Proportional Symbols' smallest and largest
-  sizes, outline, line and stroke widths and offsets, dash lengths, and the widths of layout
-  lines, rectangles, ellipses and grids) are in points of 1/96 inch, a screen pixel at 100 %:
+- **Symbol sizes and line widths** are in points of 1/96 inch, a screen pixel at 100 %. These
+  include marker sizes, Proportional Symbols' smallest and largest sizes, outline, line and
+  stroke widths and offsets, dash lengths, line marks, fill patterns, diagrams, drop shadows and
+  glows, clusters, heat maps and point displacement, graphics, and the widths of layout lines,
+  rectangles, ellipses, grids, frame borders and backgrounds. Three label lengths are measured
+  this way too: a class's clearance, the distance within which duplicates are left out, and a
+  callout's longest line. Such a size is drawn so:
   a 72 pt circle marker is 72 pixels across in a map exported at 96 dpi, which is 0.75 inch, and
   1 pt is 0.75 of a typographic point. Other shapes differ from the circle: a square is 0.9 of
   its size across, a diamond 0.9 wide and 1.15 tall, a triangle as wide and 0.93 tall, and a star
   about 1.14 wide and 1.09 tall.
 - **Text sizes** (labels, layout text, legend and chart text) are typographic points, 1/72 inch,
-  as in other programs: a 72 pt label's em is one inch.
+  as in other programs: a 72 pt label's em is one inch. So are the lengths drawn with the text:
+  a label's offset, halo, letter spacing, repeat, distance from its line and background, and a
+  layout text's outline and halo.
 
 So a size from ArcGIS Pro, QGIS or a style guide, where every point is 1/72 inch, is typed as is
 for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, a 0.75 pt line
-is 1. Styles imported from QGIS are converted already. The symbols of an ArcGIS map or feature
-service layer are not converted yet, a known gap, so for now they draw at 3/4 of the size the
-service gives them. The help of the main symbol commands (`layer.marker`, `layer.outline`,
-`layer.symbology`, `layer.sizeBy` and `layout.addElement`) names these sizes as points of 1/96
-inch, `layer.lineStrokes` does so for its widths and offsets, and `layout.update` for the widths
-of rectangles, ellipses and lines; other entries say only "points", or give no unit.
+is 1. Styles imported from QGIS, and the symbols of an ArcGIS map or feature service layer, are
+converted when they come in: a service's 9 pt marker is 12 here, as large as ArcGIS draws it.
+In the panes, both read "pt", and a size in points of 1/96 inch says so when the pointer rests
+on it. The command help names these sizes as points of 1/96 inch; a length it gives in points
+with no more is a text's.
 
 ### Reference scale
 
@@ -848,6 +886,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   the layer, and a command sets it too (`labels.placement={"layer": "Hospitals", "obstacleWeight":
   5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null`
   turns it off).
+- **Label Weights** (Labeling pane › Position › **All weights…**): every weight of the map in one
+  window: the **Weight** of each class of each layer with labels on, and the obstacle weight of
+  each layer that can be an obstacle, listed as in the Layers pane. A weight changed there is the
+  same setting as in that layer's Labeling pane.
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points

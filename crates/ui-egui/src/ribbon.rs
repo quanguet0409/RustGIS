@@ -1,6 +1,7 @@
 //! The ribbon: the tab strip (with the Project button) and every tab's groups. Each control runs a
 //! command by id.
 
+use crate::points::Unit;
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::Tool;
 use rustgis_engine::data::GeometryType;
@@ -1079,7 +1080,8 @@ fn tile_layers(ui: &mut Ui, app: &mut RustGisApp, t: &Tokens) {
             if ui.checkbox(&mut vis, "").on_hover_text(tl!("Show or hide")).changed() {
                 action = Some(("map.setTiles", json!({"index": i, "visible": vis})));
             }
-            let name = if layer.overlay { format!("{} · {}", layer.name, tl!("overlay")) } else { layer.name.clone() };
+            let name = crate::i18n::shaped(&layer.name);
+            let name = if layer.overlay { format!("{name} · {}", tl!("overlay")) } else { name };
             ui.allocate_ui_with_layout(vec2(160.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_width(160.0);
                 ui.add(egui::Label::new(egui::RichText::new(name).color(t.text)).truncate()).on_hover_text(&layer.url);
@@ -2681,7 +2683,7 @@ fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
             let sets: Vec<String> = app.ui.pane_sets.iter().map(|x| x.0.clone()).collect();
             small_menu(ui, app, "pane", "Pane Sets", "Save the panes you have open, and switch back to them.", move |ui, app| {
                 for n in &sets {
-                    if ui.button(n.as_str()).clicked() {
+                    if ui.button(crate::i18n::shaped(n)).clicked() {
                         let _ = app.run("ui.paneSet", json!({"load": n}));
                         ui.close();
                     }
@@ -3627,7 +3629,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 .unwrap_or_default();
             small_menu(ui, app, "bookmark", "Map Series", "One page per feature of an index layer.", |ui, app| {
                 for n in &names {
-                    if ui.radio(layout.series.as_ref().is_some_and(|s| s.layer == *n), n.as_str()).clicked() {
+                    if ui.radio(layout.series.as_ref().is_some_and(|s| s.layer == *n), crate::i18n::shaped(n)).clicked() {
                         let _ = app.run("layout.series", json!({"layout": li, "layer": n, "frame": frame}));
                         ui.close();
                     }
@@ -4554,7 +4556,9 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
         let item = if chosen.is_empty() { item } else { item.on_hover_text(chosen) };
         if item.clicked() {
             ui.close();
-            if let Some(path) = crate::dialogs::pick_open(&["rgis", "rgisx"], tl!("RustGIS project"))
+            if let Some(open) = &app.services.open_async {
+                open("startupProject");
+            } else if let Some(path) = crate::dialogs::pick_open(&["rgis", "rgisx"], tl!("RustGIS project"))
                 && let Err(e) = app.run("ui.startup", json!({"project": {"path": path}}))
             {
                 app.session.notify(e, true);
@@ -4784,7 +4788,7 @@ fn mask_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Lay
             ui.close();
         }
         for n in &polys {
-            if ui.radio(cur.as_deref() == Some(n.as_str()), n.as_str()).clicked() {
+            if ui.radio(cur.as_deref() == Some(n.as_str()), crate::i18n::shaped(n)).clicked() {
                 let _ = app.run("layer.mask", json!({"mask": n}));
                 ui.close();
             }
@@ -4860,10 +4864,10 @@ pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgi
     egui::Grid::new(("raster_mask_grid", layer.id)).num_columns(2).show(ui, |ui| {
         let label = ui.label(tl!("Raster"));
         egui::ComboBox::from_id_salt(("raster_mask_raster", layer.id))
-            .selected_text(f.raster.as_str())
+            .selected_text(crate::i18n::shaped(&f.raster))
             .show_ui(ui, |ui| {
                 for r in &rasters {
-                    ui.selectable_value(&mut f.raster, r.clone(), r.as_str());
+                    ui.selectable_value(&mut f.raster, r.clone(), crate::i18n::shaped(r));
                 }
             })
             .response
@@ -5096,10 +5100,10 @@ fn shadow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<r
     let rows = current.map(|s| s.drawn()).map(|sh| {
         (
             vec![
-                ("dx", tl!("Across"), sh.dx, -lim, lim, 1.0, " pt"),
-                ("dy", tl!("Down"), sh.dy, -lim, lim, 1.0, " pt"),
-                ("blur", tl!("Blur"), sh.blur, 0.0, SHADOW_BLUR_POINTS, 1.0, " pt"),
-                ("opacity", tl!("Opacity"), sh.opacity, 0.0, 1.0, 100.0, " %"),
+                ("dx", tl!("Across"), sh.dx, -lim, lim, 1.0, Unit::SymbolPt),
+                ("dy", tl!("Down"), sh.dy, -lim, lim, 1.0, Unit::SymbolPt),
+                ("blur", tl!("Blur"), sh.blur, 0.0, SHADOW_BLUR_POINTS, 1.0, Unit::SymbolPt),
+                ("opacity", tl!("Opacity"), sh.opacity, 0.0, 1.0, 100.0, Unit::Other(" %")),
             ],
             sh.color,
         )
@@ -5114,9 +5118,9 @@ fn glow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<rus
     let rows = current.map(|g| g.drawn()).map(|g| {
         (
             vec![
-                ("spread", tl!("Spread"), g.spread, 0.0, GLOW_SPREAD_POINTS, 1.0, " pt"),
-                ("blur", tl!("Blur"), g.blur, 0.0, SHADOW_BLUR_POINTS, 1.0, " pt"),
-                ("opacity", tl!("Opacity"), g.opacity, 0.0, 1.0, 100.0, " %"),
+                ("spread", tl!("Spread"), g.spread, 0.0, GLOW_SPREAD_POINTS, 1.0, Unit::SymbolPt),
+                ("blur", tl!("Blur"), g.blur, 0.0, SHADOW_BLUR_POINTS, 1.0, Unit::SymbolPt),
+                ("opacity", tl!("Opacity"), g.opacity, 0.0, 1.0, 100.0, Unit::Other(" %")),
             ],
             g.color,
         )
@@ -5126,7 +5130,7 @@ fn glow_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, current: Option<rus
 
 /// A row of [`beneath_controls`]: the key it sets, its label, the value drawn, its range, the
 /// factor it is shown at and its unit.
-type BeneathRow = (&'static str, &'static str, f64, f64, f64, f64, &'static str);
+type BeneathRow = (&'static str, &'static str, f64, f64, f64, f64, Unit);
 
 /// The controls of an effect drawn beneath layer `id` (a drop shadow or an outer glow): a box that
 /// turns it on or off with `command`, then, when it is on, its `rows` and its colour, each change
@@ -5153,15 +5157,20 @@ fn beneath_controls(
     }
     let Some((rows, color)) = rows else { return };
     egui::Grid::new((command, id)).num_columns(2).show(ui, |ui| {
-        for (key, label, value, lo, hi, shown_as, suffix) in rows {
+        for (key, label, value, lo, hi, shown_as, unit) in rows {
             let input_label = ui.label(label);
             let mut v = value * shown_as;
             let drag = Dragged::lend(ui, egui::Id::unique((command, key, id)), &mut v);
             let resp = ui
                 .add(
-                    egui::DragValue::new(&mut v).update_while_editing(false).range(lo * shown_as..=hi * shown_as).speed(0.1).suffix(suffix),
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(lo * shown_as..=hi * shown_as)
+                        .speed(0.1)
+                        .suffix(unit.suffix()),
                 )
                 .labelled_by(input_label.id);
+            let resp = unit.hint(resp);
             if drag.settled(ui, &resp, &mut v) && v != value * shown_as {
                 set(app, key, json!(v / shown_as));
             }
@@ -5191,13 +5200,11 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
         let mut r = shown;
         let drag = Dragged::lend(ui, egui::Id::unique(("heat_radius", id)), &mut r);
         let (lo, hi) = if heat.metres { HEAT_RADIUS_METRES } else { HEAT_RADIUS_POINTS };
+        let unit = if heat.metres { Unit::Other(" m") } else { Unit::SymbolPt };
         let resp = ui
-            .add(egui::DragValue::new(&mut r).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(if heat.metres {
-                " m"
-            } else {
-                " pt"
-            }))
+            .add(egui::DragValue::new(&mut r).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(unit.suffix()))
             .labelled_by(input_label.id);
+        let resp = unit.hint(resp);
         if drag.settled(ui, &resp, &mut r) && r != shown {
             set(app, json!({"radius": r}));
         }
@@ -5300,9 +5307,15 @@ fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engi
             let mut v = shown;
             let drag = Dragged::lend(ui, egui::Id::unique(("cluster", key, id)), &mut v);
             let resp = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(" pt"))
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!(tip));
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(lo..=hi)
+                        .speed(shown * 0.02)
+                        .suffix(Unit::SymbolPt.suffix()),
+                )
+                .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint_with(resp, tl!(tip));
             if drag.settled(ui, &resp, &mut v) && v != shown {
                 set(app, json!({key: v}));
             }
@@ -5367,10 +5380,10 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
                         .range(lo..=hi)
                         .speed(shown.max(1.0) * 0.02)
                         .max_decimals(2)
-                        .suffix(" pt"),
+                        .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!(tip));
+                .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint_with(resp, tl!(tip));
             if drag.settled(ui, &resp, &mut v) && v != shown {
                 set(app, json!({key: v}));
             }
@@ -5909,7 +5922,7 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             });
             let mut w = layer.renderer.base_symbol().stroke_width;
             ui.horizontal(|ui| {
-                let resp = ui.add(egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=10.0).speed(0.05).suffix(" pt"));
+                let resp = Unit::SymbolPt.add(ui, egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=10.0).speed(0.05));
                 if crate::widgets::changed(&resp) {
                     crate::widgets::one_step_per_press(app, &resp);
                     let _ = app.run("layer.outline", json!({"width": w}));
@@ -5923,12 +5936,9 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
                     // back into it as soon as the tab is shown (#4207).
                     use rustgis_engine::map::symbology::{MAX_MARKER_SIZE, MIN_MARKER_SIZE};
                     let was = s;
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut s)
-                            .update_while_editing(false)
-                            .range(MIN_MARKER_SIZE..=MAX_MARKER_SIZE)
-                            .speed(0.1)
-                            .suffix(" pt"),
+                    let resp = Unit::SymbolPt.add(
+                        ui,
+                        egui::DragValue::new(&mut s).update_while_editing(false).range(MIN_MARKER_SIZE..=MAX_MARKER_SIZE).speed(0.1),
                     );
                     // egui adds an arrow key's step after it clamps to the range: kept in it here.
                     let s = s.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
@@ -6389,7 +6399,13 @@ fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 // Another layer or class gets a distinct widget, so an in-flight drag cannot move to it.
                 ui.push_id(("label_size", layer.id, c.name), |ui| {
                     let r = ui
-                        .add(egui::DragValue::new(&mut size).update_while_editing(false).range(range).speed(0.1).suffix(" pt"))
+                        .add(
+                            egui::DragValue::new(&mut size)
+                                .update_while_editing(false)
+                                .range(range)
+                                .speed(0.1)
+                                .suffix(Unit::TextPt.suffix()),
+                        )
                         .labelled_by(input_label.id);
                     if crate::widgets::changed(&r) {
                         label_size_drag(app, ui, &layer, &c, size);

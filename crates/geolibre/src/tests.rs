@@ -12,12 +12,12 @@ fn a_vector_input_is_staged_with_its_fields_in_the_layers_order() {
     let mut ds = Dataset::new("fields", rustgis_data::GeometryType::Point, names.map(|n| Field::new(n, FieldType::Integer)).to_vec());
     ds.push(Some(Geometry::Point(Coord::new(-81.0, 42.0))), (1..=4).map(rustgis_data::Value::Int).collect());
     let properties = r#""properties":{"name":1,"zeta":2,"Beta":3,"alpha":4}"#;
-    let (bytes, lost) = vector_bytes(&ds, &[], Crs::LonLat, &Crs::LonLat.transformer().unwrap()).unwrap();
+    let (bytes, lost) = vector_bytes(&ds, &[], Crs::LonLat, &Crs::LonLat.transformer().unwrap(), &mut Default::default()).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert_eq!(lost, 0);
     assert!(text.starts_with(r#"{"type":"FeatureCollection","#) && text.contains(properties), "{text}");
     let utm = Crs::from_epsg(32617).unwrap();
-    let (bytes, lost) = vector_bytes(&ds, &[], utm, &utm.transformer().unwrap()).unwrap();
+    let (bytes, lost) = vector_bytes(&ds, &[], utm, &utm.transformer().unwrap(), &mut Default::default()).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert_eq!(lost, 0);
     let declared = r#"{"crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32617"}},"type":"FeatureCollection","#;
@@ -593,7 +593,7 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
         notes: Vec::new(),
         staging: None,
     };
-    let error = stage(&inputs, "preview", Data::Raster, &tf, &mut job).unwrap_err();
+    let error = stage(&inputs, "preview", Data::Raster, &tf, &mut job, &mut Default::default()).unwrap_err();
     assert!(error.contains("no longer there"), "{error}");
     assert!(job.files.is_empty(), "placeholder must not be staged as a TIFF");
 }
@@ -663,7 +663,7 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
             notes: Vec::new(),
             staging: None,
         };
-        let staged = stage(&inputs, layer, data, &tf, &mut job);
+        let staged = stage(&inputs, layer, data, &tf, &mut job, &mut Default::default());
         let names: Vec<&str> = job.files.iter().map(|(name, _)| name.as_str()).collect();
         match expected {
             Ok(file) => {
@@ -861,6 +861,33 @@ fn bad_inputs_are_errors_not_crashes() {
         }
         let junk: serde_json::Map<String, Value> = t.params.iter().map(|p| (p.name.to_string(), json!("nope;(("))).collect();
         assert!(rustgis_analysis::run(t.id, &f, &Value::Object(junk)).is_err(), "{}", t.id);
+    }
+}
+
+/// A repeated layer contributes its changed field names once, even when staged twice.
+#[test]
+fn geojson_input_renames_reach_the_geolibre_result() {
+    let manifest = json!({
+        "id":"test_inputs", "display_name":"Test inputs", "category":"Vector", "summary":"",
+        "params":[{"name":"input","io_role":"input","data_kind":"vector","required":true,
+                   "schema":{"kind":"input","cardinality":"multiple"}}]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let mut f = Fixture::new();
+    for second in ["v_2", "v"] {
+        let fields = ["v", second, "v_1"].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        f.points = Dataset::new("pts", rustgis_data::GeometryType::Point, fields);
+        f.points.push(Some(Geometry::Point(Coord::new(-81., 42.))), (3..=5).map(rustgis_data::Value::Int).collect());
+        let job = prepare_with(&spec, &meta, &TakenNames(&f, &["PTS"]), &json!({"input":"pts;PTS"})).unwrap();
+        assert_eq!(job.files.len(), 2);
+        let fc: Value = serde_json::from_slice(&job.files[0].1).unwrap();
+        assert_eq!(fc["features"][0]["properties"], json!({"v":3,"v_2":4,"v_1":5}));
+        let result = finish(&job, &mut [], &[], None);
+        let changed: Vec<_> = result.losses.iter().filter(|m| m.code == LossCode::ChangedFieldName).collect();
+        assert_eq!(changed.len(), usize::from(second == "v"));
+        if second == "v" {
+            assert!(changed[0].text.contains("1 field name was") && changed[0].text.contains("'v' → 'v_2'"));
+        }
     }
 }
 
@@ -1344,6 +1371,129 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
+/// Runner 1.8.3 calls these CSV outputs `file`, so category-based extension guesses are wrong
+/// (#4525). The keys, rather than a free-text description, define the compatibility exception.
+const FILE_CSV: [(&str, &str, &str); 5] = [
+    ("calculate_distance_band", "output", "Vector"),
+    ("band_collection_statistics", "output", "Raster"),
+    ("extract_spectra_from_image", "output", "Raster"),
+    ("presence_only_prediction", "report", "Raster"),
+    ("storage_capacity", "output", "Raster"),
+];
+
+fn file_output_manifest(id: &str, name: &str, category: &str) -> Value {
+    json!({"id": id, "display_name": label_of(id), "category": category, "params": [
+        {"name": name, "io_role": "output", "data_kind": "file", "required": false, "schema": {"kind": "output"}}
+    ]})
+}
+
+#[test]
+fn file_csv_outputs_use_explicit_tool_and_parameter_pairs() {
+    let f = Fixture::new();
+    let got: Vec<_> = FILE_CSV
+        .iter()
+        .map(|&(id, name, category)| {
+            let (spec, meta) = spec_of(&file_output_manifest(id, name, category)).unwrap();
+            prepare_with(&spec, &meta, &f, &json!({})).unwrap().argv("/work")
+        })
+        .collect();
+    let expected: Vec<_> = FILE_CSV.iter().map(|&(_, name, _)| vec![format!("--{name}=/work/{name}.csv")]).collect();
+    assert_eq!(got, expected);
+    // Other parameters and tools still follow their declared kind/category. Even these known
+    // names must respect an explicit raster declaration if a later runner changes its contract.
+    for (id, name, category) in FILE_CSV {
+        for (tool, param, kind, ext) in [
+            (id, "other", "file", if category == "Vector" { "geojson" } else { "tif" }),
+            ("another_tool", name, "file", if category == "Vector" { "geojson" } else { "tif" }),
+            (id, name, "raster", "tif"),
+        ] {
+            let mut manifest = file_output_manifest(tool, param, category);
+            manifest["params"][0]["data_kind"] = json!(kind);
+            let (spec, meta) = spec_of(&manifest).unwrap();
+            let job = prepare_with(&spec, &meta, &f, &json!({})).unwrap();
+            assert_eq!(job.argv("/work"), [format!("--{param}=/work/{param}.{ext}")], "{tool}.{param}");
+        }
+    }
+}
+
+#[test]
+fn file_csv_outputs_finish_as_tables_without_parse_errors() {
+    let f = Fixture::new();
+    // Synthetic CSV in the distance-band format, with 200 per-feature rows.
+    let mut csv = String::from("feature_id,kth_neighbor_distance\n");
+    for i in 0..200 {
+        csv.push_str(&format!("{i},{}\n", 100.5 + f64::from(i)));
+    }
+    for (id, name, category) in FILE_CSV {
+        let (spec, meta) = spec_of(&file_output_manifest(id, name, category)).unwrap();
+        let job = prepare_with(&spec, &meta, &f, &json!({"output": "Distances"})).unwrap();
+        let file = job.outputs[0].0.clone();
+        let result = finish(&job, &mut [(file, csv.as_bytes().to_vec())], &[], None);
+        assert!(result.messages.is_empty() && result.losses.is_empty(), "{id}.{name}: {:?} {:?}", result.messages, result.losses);
+        let Output::Layers(layers) = result.output else { panic!("{id}.{name}: expected a table") };
+        let [OutputLayer::Table(table)] = layers.as_slice() else { panic!("{id}.{name}: {layers:?}") };
+        assert_eq!(table.name, "Distances");
+        assert_eq!(table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["feature_id", "kth_neighbor_distance"]);
+        assert_eq!(table.features.len(), 200);
+        assert_eq!(table.features.value(199, 0), &rustgis_data::Value::Int(199));
+        assert_eq!(table.features.value(199, 1), &rustgis_data::Value::Float(299.5));
+    }
+}
+
+/// End-to-end checks when a supported runner is installed, as for the other runner tests.
+#[test]
+fn file_csv_outputs_run_distance_band_and_band_statistics() {
+    if runner::find().is_none() {
+        eprintln!("skipped: no GeoLibre runner (set {})", runner::ENV);
+        return;
+    }
+    let mut f = Fixture::new();
+    f.dem = Raster::new("dem", 40, 40, vec![f.dem.bands[0].data.clone(); 2], f.dem.transform, f.dem.crs, None, ColorHint::Gray, "Float32")
+        .unwrap();
+    f.tiff = rustgis_data::raster::geotiff::write_all(&f.dem).unwrap();
+    f.points = Dataset::new("pts", rustgis_data::GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    let tf = f.dem.crs.transformer().unwrap();
+    for i in 0..200 {
+        let point = tf.to_lonlat(Coord::new(500_000.0 + f64::from(i % 20) * 100.0, 4_650_000.0 + f64::from(i / 20) * 100.0)).unwrap();
+        f.points.push(Some(Geometry::Point(point)), vec![rustgis_data::Value::Int(i64::from(i))]);
+    }
+    for (tool, params, rows, fields) in [
+        (
+            "geolibre:calculate_distance_band",
+            json!({"input":"pts", "neighbors":5, "output":"Distances"}),
+            200,
+            vec!["feature_id", "kth_neighbor_distance"],
+        ),
+        (
+            "geolibre:band_collection_statistics",
+            json!({"inputs":"embedded", "detail":"brief", "output":"Statistics"}),
+            2,
+            vec!["band", "count", "min", "max", "mean", "std"],
+        ),
+    ] {
+        // The relevant 1.8.3 manifest fields; avoid global discovery, whose full manifest list
+        // exceeds the deliberately small subprocess-output cap of this test build.
+        let id = tool.strip_prefix(PREFIX).unwrap();
+        let is_distance = id == "calculate_distance_band";
+        let mut manifest = file_output_manifest(id, "output", if is_distance { "Vector" } else { "Raster" });
+        manifest["params"].as_array_mut().unwrap().extend([
+            json!({"name": if is_distance { "input" } else { "inputs" }, "io_role":"input",
+                "data_kind": if is_distance { "vector" } else { "raster" }, "required":true, "schema":{"kind":"input"}}),
+            json!({"name":"neighbors", "data_kind":"number", "schema":{"kind":"scalar"}}),
+            json!({"name":"detail", "data_kind":"string", "schema":{"kind":"string"}}),
+        ]);
+        let (spec, meta) = spec_of(&manifest).unwrap();
+        let job = prepare_with(&spec, &meta, &f, &params).unwrap();
+        let result = native::run(&job).unwrap();
+        let Output::Layers(layers) = result.output else { panic!("{tool}: expected table, {:?}", result.messages) };
+        let [OutputLayer::Table(table)] = layers.as_slice() else { panic!("{tool}: {layers:?}, {:?}", result.messages) };
+        assert_eq!(table.name, params["output"].as_str().unwrap());
+        assert_eq!(table.features.len(), rows, "{tool}");
+        assert_eq!(table.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), fields, "{tool}");
+        assert!(result.losses.is_empty(), "{tool}: {:?}", result.losses);
+    }
+}
+
 /// The table outputs #4247 reports: the runner (1.8.3) writes each with its vector writer, which
 /// refuses a `.csv` path ("Unknown or unsupported vector format").
 const NOT_CSV: [(&str, &str); 10] = [
@@ -1545,7 +1695,7 @@ fn features_passed_without_geometry_keep_their_code_to_the_result() {
         notes: Vec::new(),
         staging: None,
     };
-    stage(&f, "pts", Data::Vector, &tf, &mut job).unwrap();
+    stage(&f, "pts", Data::Vector, &tf, &mut job, &mut Default::default()).unwrap();
     assert!(job.notes.is_empty(), "a clean layer says nothing: {:?}", job.notes);
     // A point with no place in the zone (no coordinates to give it).
     f.points.features.push_row(Feature {
@@ -1553,7 +1703,7 @@ fn features_passed_without_geometry_keep_their_code_to_the_result() {
         geometry: Some(Geometry::Point(Coord::new(f64::NAN, f64::NAN))),
         attrs: vec![rustgis_data::Value::Int(2)],
     });
-    stage(&f, "pts", Data::Vector, &tf, &mut job).unwrap();
+    stage(&f, "pts", Data::Vector, &tf, &mut job, &mut Default::default()).unwrap();
     let [note] = &job.notes[..] else { panic!("one notice: {:?}", job.notes) };
     assert_eq!(note.loss, Some(LossCode::DroppedGeometry));
     assert!(note.text.starts_with("pts: 1 features lie outside the working coordinate system"), "{note:?}");
@@ -1842,29 +1992,82 @@ fn assign_projection_vector_is_refused_for_define_projection() {
     assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
 }
 
-/// A run says which system the map's vector layers were staged in, and by how much a tool that measures
-/// on the plane measures too large where the data reach far from the zone's meridian (#4195).
+/// Assign Projection Vector given a raster layer refuses it as the wrong kind of input and names
+/// Assign Projection Raster (#4596). The map holds a raster layer with an empty feature dataset, so
+/// it was refused as a vector layer would be, with advice to use Define Projection, which refuses
+/// rasters. A raster whose pixels are still being read is refused the same way, and a vector layer
+/// still gets the Define Projection advice.
+#[test]
+fn assign_projection_vector_on_a_raster_names_assign_projection_raster() {
+    /// The fixture's layers as the map holds them: a raster layer has an empty feature dataset.
+    struct AsMapped {
+        f: Fixture,
+        empty: Dataset,
+    }
+    impl Inputs for AsMapped {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            if matches!(layer, "dem" | "unread") { Some(&self.empty) } else { self.f.dataset(layer) }
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+            self.f.raster(layer)
+        }
+        fn is_raster(&self, layer: &str) -> bool {
+            matches!(layer, "dem" | "unread")
+        }
+    }
+    let inputs = AsMapped { f: Fixture::new(), empty: Dataset::new("dem", rustgis_data::GeometryType::None, vec![]) };
+    let manifest = json!({
+        "id": "assign_projection_vector", "display_name": "Assign Projection Vector", "category": "Projection", "summary": "",
+        "params": [
+            {"name": "input", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "epsg", "data_kind": "number", "required": true, "schema": {"kind": "scalar"}},
+            {"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let refused = |input: &str| {
+        let params = rustgis_analysis::resolve_params(&spec, &json!({"input": input, "epsg": 32723})).unwrap();
+        prepare_with(&spec, &meta, &inputs, &params).unwrap_err()
+    };
+    for raster in ["dem", "unread"] {
+        assert_eq!(
+            refused(raster),
+            format!(
+                "Assign Projection Vector: '{raster}' is a raster layer, and this tool takes vector data; use Assign Projection Raster for a raster"
+            )
+        );
+    }
+    assert!(refused("pts").contains("use Define Projection (`layer.defineProjection`"), "{}", refused("pts"));
+}
+
+/// A run says which system the map's vector layers were staged in, and is refused where the data
+/// reach far enough from the zone's meridian that a tool that measures on the plane measures too
+/// large (#4195).
 #[test]
 fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
     let staged_as = |x: Extent| {
         let crs = working_crs(&[], &[x]);
-        staging_note(crs, &x, &crs.transformer().unwrap())
+        staging_note(crs, &x, &crs.transformer().unwrap(), true)
     };
-    let note = |x: Extent| staged_as(x).map(|n| n.text);
-    // The loss code each says with, for `--strict`, Python and MCP.
-    let code = |x: Extent| staged_as(x).map(|n| n.loss);
+    let note = |x: Extent| staged_as(x).unwrap().map(|n| n.text);
+    let refused = |x: Extent| staged_as(x).unwrap_err();
+    // None says it with a loss code: they are plain notes, or a refusal.
+    let code = |x: Extent| staged_as(x).unwrap().map(|n| n.loss);
     let staged = "the map's vector layers are staged in WGS 84 / UTM zone";
+    let way_out = "more than the 0.5% in length allowed for a GeoLibre tool other than Reproject Vector (RustGIS can't tell which tools measure). Make a layer of the part in one UTM zone (within about 6° of its central meridian) with Make Layer From Selected Features (`select.layerFromSelection`; a selection alone is staged in the zone of its whole layer) and run the tool on it, one zone at a time; or, on the desktop or command line, export the layers in one projected system that suits the whole area (an equal-area one for areas) with `share.exportLayer` and \"crs\", and run the tool on the exported files by their paths, which are passed in their own system";
     // The issue's zones and lakes, 69°E to 94°E at 22°N–23°N: zone 44N, 13° from its meridian.
     // Lengths there come out 2.22% too large and areas 4.49% (Snyder's series for the ellipsoid's
-    // transverse Mercator scale), said rounded up.
+    // transverse Mercator scale), said rounded up: refused.
     assert_eq!(
-        note(e(69.0, 22.0, 94.0, 23.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
-        ))
+        refused(e(69.0, 22.0, 94.0, 23.0)),
+        format!(
+            "refused: {staged} 44N (EPSG:32644), the zone around their centre, but the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large, {way_out}"
+        )
     );
-    assert_eq!(code(e(69.0, 22.0, 94.0, 23.0)), Some(Some(LossCode::ApproximatedStagingScale)));
     // The west zone alone is in its own zone, near its meridian: only the zone is said, as no loss.
     assert_eq!(note(e(69.0, 22.0, 70.0, 23.0)).as_deref(), Some(&*format!("{staged} 42N (EPSG:32642), the zone around their centre")));
     assert_eq!(code(e(69.0, 22.0, 70.0, 23.0)), Some(None));
@@ -1872,32 +2075,17 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     // (0.51%, areas 1.03%).
     assert_eq!(note(e(-80.5, -1.0, -75.0, 1.0)).as_deref(), Some(&*format!("{staged} 18N (EPSG:32618), the zone around their centre")));
     assert_eq!(
-        note(e(-81.0, -1.0, -75.0, 1.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 18N (EPSG:32618), the zone around their centre; the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large"
-        ))
+        refused(e(-81.0, -1.0, -75.0, 1.0)),
+        format!(
+            "refused: {staged} 18N (EPSG:32618), the zone around their centre, but the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large, {way_out}"
+        )
     );
     // Measured at the latitude nearest the equator: 10°, not 40° (2.52%, 5.11%).
-    assert_eq!(
-        note(e(68.0, 10.0, 94.0, 40.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"
-        ))
-    );
+    assert!(refused(e(68.0, 10.0, 94.0, 40.0)).contains("13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"));
     // South of the equator, likewise.
-    assert_eq!(
-        note(e(68.0, -30.0, 94.0, -22.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
-        ))
-    );
+    assert!(refused(e(68.0, -30.0, 94.0, -22.0)).starts_with(&format!("refused: {staged} 44S (EPSG:32744)")));
     // Across the equator, measured on it (2.61%, 5.28%).
-    assert_eq!(
-        note(e(68.0, -30.0, 94.0, 22.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.7% and areas up to 5.3% too large"
-        ))
-    );
+    assert!(refused(e(68.0, -30.0, 94.0, 22.0)).contains("lengths up to 2.7% and areas up to 5.3% too large"));
     // Wider than 40° of longitude, longitude/latitude; no data, nothing.
     assert_eq!(
         note(e(-100.0, 0.0, -50.0, 10.0)).as_deref(),
@@ -1997,17 +2185,6 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
         finish(&job, &mut [], &[], None).messages,
         [format!("Join Points: {staged} 17N (EPSG:32617), the zone around their centre"), "Join Points finished without output".into()]
     );
-    // A second point 20° east of the first: zone 19N, 12° from its meridian at 42°N. The warning
-    // keeps its loss code under the tool's name, and isn't taken for output either.
-    let mut wide = Fixture::new();
-    let Some(Geometry::Point(first)) = wide.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
-    let east = Coord::new(first.x + 20.0, first.y);
-    wide.points.features.push_row(Feature { id: 2, geometry: Some(Geometry::Point(east)), attrs: vec![rustgis_data::Value::Int(2)] });
-    let r = run(&wide, json!({"points": "pts"}), &[]);
-    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
-    assert!(loss.text.starts_with(&format!("Extract Values: {staged} 19N (EPSG:32619)")), "{}", loss.text);
-    assert_eq!(loss.code, LossCode::ApproximatedStagingScale);
-    assert_eq!(r.messages, [nothing]);
     // It comes before what staging found, which, as before, counts as something said.
     let job = Job {
         tool: "extract_values".into(),
@@ -2020,6 +2197,117 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
         staging: Some(Note::plain("staged")),
     };
     assert_eq!(finish(&job, &mut [], &[], None).messages, ["staged", "pts: 1 feature left out"]);
+}
+
+/// The issue's runs (#4195): Summarize Within on zones and lakes 25° wide is refused before anything
+/// is staged, saying how far they reach and how to proceed; 1° wide, it runs as before; and the way
+/// out, the data in one projected system given by their files' paths, is passed as it is.
+#[test]
+fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
+    /// Layers, and the rows selected in them (by layer name).
+    struct Layers(Vec<Dataset>, Vec<(&'static str, Vec<usize>)>);
+    impl Inputs for Layers {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            self.0.iter().find(|d| d.name == layer)
+        }
+        fn selection(&self, layer: &str) -> &[usize] {
+            self.1.iter().find(|(n, _)| *n == layer).map_or(&[], |(_, rows)| rows.as_slice())
+        }
+    }
+    // Squares at 22°N, each `size`° wide, their west edges at `wests`, in longitude/latitude as a
+    // run is given them.
+    let squares = |name: &str, wests: &[f64], size: f64| {
+        let mut ds = Dataset::new(name, rustgis_data::GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        for (i, &w) in wests.iter().enumerate() {
+            let ring = vec![
+                Coord::new(w, 22.0),
+                Coord::new(w + size, 22.0),
+                Coord::new(w + size, 22.0 + size),
+                Coord::new(w, 22.0 + size),
+                Coord::new(w, 22.0),
+            ];
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![rustgis_data::Value::Int(i as i64 + 1)]);
+        }
+        ds
+    };
+    let manifest = |id: &str, name: &str, inputs: &[&str]| {
+        let mut params: Vec<Value> = inputs
+            .iter()
+            .map(|p| json!({"name": p, "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}}))
+            .collect();
+        params.push(json!({"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}));
+        json!({"id": id, "display_name": name, "category": "Vector", "summary": "", "params": params})
+    };
+    let (spec, meta) = spec_of(&manifest("summarize_within", "Summarize Within", &["polygons", "input"])).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"polygons": "zones", "input": "lakes"})).unwrap();
+    let run = |layers: &Layers| prepare_with(&spec, &meta, layers, &params);
+    let wide = || Layers(vec![squares("zones", &[69.0, 81.0, 93.0], 1.0), squares("lakes", &[69.25, 81.25, 93.25], 0.5)], Vec::new());
+
+    // 25° wide, in longitude/latitude: refused, with nothing staged or run.
+    let error = run(&wide()).unwrap_err();
+    assert!(
+        error.starts_with(
+            "Summarize Within: refused: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre, but the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large, more than the 0.5% in length allowed for a GeoLibre tool other than Reproject Vector"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("`select.layerFromSelection`") && error.contains("one projected system that suits the whole area"), "{error}");
+    // 1° wide: runs as before, staged in its zone, saying so.
+    let narrow = Layers(vec![squares("zones", &[69.0], 1.0), squares("lakes", &[69.25], 0.5)], Vec::new());
+    let job = run(&narrow).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32642).unwrap());
+    assert_eq!(job.files.len(), 2);
+    let said = finish(&job, &mut [], &[], None).messages;
+    assert_eq!(
+        said.first().map(String::as_str),
+        Some("Summarize Within: the map's vector layers are staged in WGS 84 / UTM zone 42N (EPSG:32642), the zone around their centre")
+    );
+
+    // The way out: the same data exported in one projected system that suits the whole area, and
+    // given by their paths, are passed as they are, in that system, with no refusal.
+    let dir = std::env::temp_dir().join(format!("rustgis-4195-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| {
+        let path = dir.join(format!("{name}.geojson"));
+        std::fs::write(&path, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        path.display().to_string()
+    };
+    let (zones, lakes) = (file("zones"), file("lakes"));
+    let by_path = rustgis_analysis::resolve_params(&spec, &json!({"polygons": zones, "input": lakes})).unwrap();
+    let job = prepare_with(&spec, &meta, &wide(), &by_path);
+    let _ = std::fs::remove_dir_all(&dir);
+    let job = job.unwrap();
+    assert!(job.files.is_empty(), "nothing staged");
+    assert_eq!(job.args("/work").first(), Some(&("polygons".to_string(), json!(zones))));
+    assert_eq!(finish(&job, &mut [], &[], None).messages, ["Summarize Within finished without output"]);
+
+    // A selection of the wide layers near the zone's meridian (81°E) is staged in the zone of the
+    // whole layers, 44N, as before, and runs: how far the data reach is measured over what is
+    // staged, not over features the run leaves out.
+    let mut selected = wide();
+    selected.1 = vec![("zones", vec![1]), ("lakes", vec![1])];
+    let job = run(&selected).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32644).unwrap());
+    let r = finish(&job, &mut [], &[], None);
+    assert!(r.losses.is_empty(), "{:?}", r.losses);
+    assert_eq!(
+        r.messages.first().map(String::as_str),
+        Some("Summarize Within: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre")
+    );
+    // A selection far from that meridian (69°E) is still refused, by its own reach (12°, not 13°).
+    selected.1 = vec![("zones", vec![0]), ("lakes", vec![0])];
+    let error = run(&selected).unwrap_err();
+    assert!(error.contains("the data reach 12.0° from its central meridian (81°E)"), "{error}");
+
+    // Reproject Vector converts rather than measures: never refused.
+    let (spec, meta) = spec_of(&manifest("reproject_vector", "Reproject Vector", &["input"])).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "lakes"})).unwrap();
+    let job = prepare_with(&spec, &meta, &wide(), &params).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32644).unwrap());
+    assert_eq!(
+        finish(&job, &mut [], &[], None).messages.first().map(String::as_str),
+        Some("Reproject Vector: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre")
+    );
 }
 
 /// Mosaic's summary from runner 1.8.3 says it blends where its inputs overlap, but it keeps one
@@ -2044,4 +2332,256 @@ fn mosaic_says_it_keeps_one_inputs_cells_where_they_overlap() {
     assert_eq!(said("mosaic_with_feathering", runner), runner);
     // A language pack's text for the runner's summary isn't given for RustGIS's own.
     assert!(is_own_summary(own) && !is_own_summary(runner));
+}
+
+/// Generalized Linear Regression's report holds a model block of 3 columns, then a term block of
+/// 6 (#4501). Read as one CSV, the terms lost their statistic, probability and VIF; each block is
+/// now its own table, under its own header, with every value, and nothing is said lost.
+#[test]
+fn a_report_of_tables_of_different_widths_keeps_every_column() {
+    let job = Job {
+        tool: "generalized_linear_regression".into(),
+        name: "Generalized Linear Regression".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("report.csv".into(), "glr report".into())],
+        crs: Crs::from_epsg(31983).unwrap(),
+        notes: Vec::new(),
+        staging: None,
+    };
+    // As the runner's `report_csv` writes it (1.8.3): fourteen model rows, then the terms, the
+    // Intercept's VIF written as NaN. The same with Windows line ends, an empty VIF and numbers
+    // written in full (`9.9e-31`).
+    let model = "section,name,value\nmodel,family,gaussian\nmodel,observations,50\nmodel,terms,3\nmodel,aic,150.204\n\
+model,aicc,151.093\nmodel,log_likelihood,-71.102\nmodel,deviance,44.5\nmodel,null_deviance,849.6\nmodel,r2,0.947594\n\
+model,adjusted_r2,0.945364\nmodel,residual_ss,44.5\nkoenker,statistic,1.204\nkoenker,df,2\nkoenker,probability,0.547\n";
+    let terms = "term,coefficient,std_error,statistic,probability,vif\n\
+Intercept,2.52181603,1.01745244,2.479000,0.016800,NaN\n\
+a,1.98638761,0.07181598,27.659000,9.9e-31,1.024146\n\
+b,-1.42175201,0.12489157,-11.384000,4.1e-15,1.024146\n";
+    for report in [format!("{model}{terms}"), format!("{model}{}", terms.replace("NaN", "")).replace('\n', "\r\n")] {
+        check_glr_report(&job, &report);
+    }
+}
+
+fn check_glr_report(job: &Job, report: &str) {
+    assert_eq!(csv_blocks(report.as_bytes()).unwrap().len(), 2, "the report is split in two");
+    let r = finish(job, &mut [("report.csv".into(), report.as_bytes().to_vec())], &[], None);
+    // The Intercept's VIF the runner writes as NaN is read as empty, which is said.
+    if report.contains("NaN") {
+        let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
+        assert_eq!(loss.code, LossCode::DroppedValue);
+        assert_eq!(loss.text, "glr report: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty");
+    } else {
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+    }
+    assert_eq!(
+        r.messages,
+        ["glr report: the report holds 2 tables of different widths, each read under its own header: 'glr report', 'glr report term'"]
+    );
+    let Output::Layers(layers) = r.output else { panic!("expected tables") };
+    let [OutputLayer::Table(model), OutputLayer::Table(terms)] = layers.as_slice() else { panic!("{layers:?}") };
+    assert_eq!(model.name, "glr report");
+    assert_eq!(model.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["section", "name", "value"]);
+    assert_eq!(model.features.len(), 14);
+    assert_eq!(model.features.value(13, 1), &rustgis_data::Value::Text("probability".into()));
+    assert_eq!(terms.name, "glr report term");
+    assert_eq!(
+        terms.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["term", "coefficient", "std_error", "statistic", "probability", "vif"]
+    );
+    assert_eq!(terms.features.len(), 3);
+    let num = |row: usize, col: usize| terms.features.value(row, col).as_f64();
+    assert_eq!(terms.features.value(0, 0), &rustgis_data::Value::Text("Intercept".into()));
+    assert_eq!(num(0, 1), Some(2.52181603));
+    assert_eq!(num(0, 2), Some(1.01745244));
+    assert_eq!(num(0, 3), Some(2.479));
+    assert_eq!(num(0, 4), Some(0.0168));
+    assert!(terms.features.value(0, 5).is_null(), "{:?}", terms.features.value(0, 5));
+    assert_eq!(num(1, 3), Some(27.659));
+    assert_eq!(num(1, 4), Some(9.9e-31));
+    assert_eq!(num(1, 5), Some(1.024146));
+    assert_eq!(num(2, 1), Some(-1.42175201));
+    assert_eq!(num(2, 3), Some(-11.384));
+    assert_eq!(num(2, 4), Some(4.1e-15));
+    assert_eq!(num(2, 5), Some(1.024146));
+}
+
+/// A CSV of one width, with quoted commas and line breaks, and one with a ragged row (coming back
+/// to its width), are each one block, read as any CSV is: the split is only for distinct widths.
+#[test]
+fn csv_blocks_split_only_where_the_width_changes_for_good() {
+    assert_eq!(csv_blocks(b"a,b\n1,2\n3,4\n").unwrap(), vec![0..12]);
+    let quoted = b"a,b\n\"x,y\",2\n\"line\nbreak, too\",3\n";
+    assert_eq!(csv_blocks(quoted).unwrap(), vec![0..quoted.len()]);
+    let ragged = b"a,b,c\n1,2,3\n4,5\n6,7,8\n";
+    assert_eq!(csv_blocks(ragged).unwrap(), vec![0..ragged.len()]);
+    assert_eq!(csv_blocks(b"").unwrap(), vec![0..0]);
+    let two = b"a,b\n1,2\n\nc,d,e\n3,4,5";
+    assert_eq!(csv_blocks(two).unwrap(), [0..9, 9..two.len()]);
+    // Rows that change width for good partway are one table: the first of the new width is a
+    // row, not a header (a number in it, or nothing under it, or the first table has no row).
+    for permanent in [
+        &b"a,b,c\n1,2,3\n4,5,6,7\n8,9,10,11\n"[..],
+        b"a,b,c\n1,2,3\nx,y,z,w\n",
+        b"a,b,c\nx,y,z,w\n1,2,3,4\n",
+        b"a,b,c\n1,2,3\nx,,,\n4,5,6,7\n",
+    ] {
+        assert_eq!(csv_blocks(permanent).unwrap(), vec![0..permanent.len()], "{}", String::from_utf8_lossy(permanent));
+    }
+    // A header that says its names in quotes, as some writers do, is still one.
+    let quoted_header = b"a,b\n1,2\n\"t\",\"x\",\"y\"\nq,3,4\n";
+    assert_eq!(csv_blocks(quoted_header).unwrap(), [0..8, 8..quoted_header.len()]);
+    // A later block whose first cell is empty, or names a table already added, is numbered.
+    assert_eq!(block_name("r", b",x,y\n", &(0..5), &["r".into()]), "r 2");
+    assert_eq!(block_name("r", b"t,x\n", &(0..4), &["r".into(), "r t".into()]), "r 3");
+    // A file of one width (a table output) reads as before: one table, nothing said.
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let r = finish(&job, &mut [("out.csv".into(), ragged.to_vec())], &[], None);
+    let Output::Layers(layers) = r.output else { panic!("expected a table") };
+    assert!(matches!(layers.as_slice(), [OutputLayer::Table(t)] if t.name == "Out" && t.features.len() == 3), "{layers:?}");
+    assert!(r.messages.iter().all(|m| !m.contains("tables of different widths")), "{:?}", r.messages);
+}
+
+/// Only a non-finite cell in a column of numbers is emptied, and the header and a text column
+/// that says `NaN` are left as written.
+#[test]
+fn non_finite_cells_are_emptied_only_in_columns_of_numbers() {
+    let mut text = b"a,b\n1,x\n2,NaN\n".to_vec();
+    assert_eq!(non_finite_cells_emptied(&mut text).unwrap(), 0);
+    assert_eq!(text, b"a,b\n1,x\n2,NaN\n");
+    let mut csv = b"nan,name,v\r\nNaN,NaN,1\r\n2,\"x,\ny\",-inf\r\n\"3\",y,inf".to_vec();
+    assert_eq!(non_finite_cells_emptied(&mut csv).unwrap(), 3);
+    assert_eq!(String::from_utf8(csv).unwrap(), "nan,name,v\r\n,NaN,1\r\n2,\"x,\ny\",\r\n\"3\",y,");
+    // A column with a cell that isn't UTF-8 (Latin-1 text) is text: its NaN stays, and the
+    // output says no loss.
+    let latin1 = b"v,name\n1,S\xe3o Paulo\n2,NaN\n".to_vec();
+    let mut text = latin1.clone();
+    assert_eq!(non_finite_cells_emptied(&mut text).unwrap(), 0);
+    assert_eq!(text, latin1);
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let r = finish(&job, &mut [("out.csv".into(), latin1)], &[], None);
+    assert!(r.losses.iter().all(|l| !l.text.contains("NaN or infinite")), "{:?}", r.losses);
+    // The only cell of a line stays a row.
+    // Every spelling the runner may write, in any case, signed or not; nothing like them.
+    for word in ["nan", "NaN", "-nan", "+NAN", "inf", "-Inf", "+inf", "Infinity", "-infinity", "+INFINITY"] {
+        assert!(non_finite_cell(word), "{word}");
+    }
+    for word in ["", "n", "na", "infinit", "--inf", "+-nan", "nan1", "1", "-"] {
+        assert!(!non_finite_cell(word), "{word}");
+    }
+    let mut one = b"v\r\nNaN\r\n1\ninf".to_vec();
+    assert_eq!(non_finite_cells_emptied(&mut one).unwrap(), 2);
+    assert_eq!(one, b"v\r\n\"\"\r\n1\n\"\"");
+}
+
+/// The passes over a staged CSV stop for Cancel, looked at once a MiB, and the output is said to
+/// be cancelled rather than read; asked often enough, it is read.
+#[test]
+fn the_passes_over_a_staged_csv_stop_for_cancel() {
+    /// Cancelled once asked `.0` times.
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CancelAfter {
+        fn cancelled(&self) -> bool {
+            let left = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            left == 0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    // Two and a half MiB with a NaN to empty: three looks in each of its four passes.
+    let csv = format!("v\nNaN\n{}", "1\n".repeat(5 << 18));
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let run = |asked: usize| {
+        let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+        finish(&job, &mut [("out.csv".into(), csv.clone().into_bytes())], &[], None)
+    };
+    for asked in [0, 2, 3, 5, 6, 8] {
+        let r = run(asked);
+        assert!(matches!(r.output, Output::Layers(ref l) if l.is_empty()), "{asked}: {:?}", r.output);
+        assert!(r.messages.iter().any(|m| m.starts_with("Out:") && m.contains("cancel")), "{asked}: {:?}", r.messages);
+    }
+    let r = run(usize::MAX);
+    let Output::Layers(layers) = r.output else { panic!("expected a table") };
+    let [OutputLayer::Table(t)] = layers.as_slice() else { panic!("expected one table") };
+    assert_eq!(t.features.len(), (5 << 18) + 1);
+    assert!(t.features.value(0, 0).is_null(), "{:?}", t.features.value(0, 0));
+    assert_eq!(t.features.value(1, 0), &rustgis_data::Value::Int(1));
+    assert_eq!(r.losses.len(), 1, "{:?}", r.losses);
+}
+
+/// A report whose tables each hold a non-finite number gives one notice for the output with the
+/// count of all of them; a table that can't be read is left out of the note, which says why.
+#[test]
+fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let report = "a,b\nx,NaN\ny,2\nterm,c,d\nz,inf,1\nw,NaN,2\n";
+    let r = finish(&job, &mut [("out.csv".into(), report.as_bytes().to_vec())], &[], None);
+    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
+    assert_eq!(loss.code, LossCode::DroppedValue);
+    assert_eq!(loss.text, "Out: 3 values the tool wrote as NaN or infinite in a column of numbers, read as empty");
+    assert_eq!(r.messages, ["Out: the report holds 2 tables of different widths, each read under its own header: 'Out', 'Out term'"]);
+    // Cancelled while its second table is read, the first is kept and the note lists it alone.
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CancelAfter {
+        fn cancelled(&self) -> bool {
+            let left = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            left == 0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let said: Vec<_> = (0..32)
+        .map(|asked| {
+            let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+            let r = finish(&job, &mut [("out.csv".into(), report.as_bytes().to_vec())], &[], None);
+            let Output::Layers(layers) = r.output else { panic!("expected tables") };
+            (layers.len(), r.messages)
+        })
+        .collect();
+    let one = said.iter().find(|(n, _)| *n == 1).unwrap_or_else(|| panic!("{said:?}"));
+    assert!(one.1.iter().any(|m| m.starts_with("Out term:") && m.contains("cancel")), "{:?}", one.1);
+    assert!(
+        one.1.contains(&"Out: the report holds 2 tables of different widths, each read under its own header: 'Out'".to_string()),
+        "{:?}",
+        one.1
+    );
 }

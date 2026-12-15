@@ -6,6 +6,7 @@
 //! ribbon's label groups edit and choose the same one (#858). The map-wide settings (Lock, Pause,
 //! View Unplaced) are on the ribbon only, and Convert on the ribbon and the layer's menu.
 
+use crate::points::Unit;
 use egui::{CornerRadius, RichText, Ui, vec2};
 use rustgis_engine::map::symbology::{
     DEFAULT_LABEL_CLASS, HALO_WIDTH, LABEL_SIZE, LabelClass, Labeling, MAX_LABEL_CLASSES, label_class_name,
@@ -33,7 +34,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(RichText::new(tl!("Select a layer in the Layers pane.")).color(t.text_dim));
         return;
     };
-    ui.label(RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     if l.is_raster() {
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Labels are drawn for feature layers, not rasters.")).color(t.text_dim));
@@ -134,10 +135,10 @@ fn extras(l: &Layer) -> impl Iterator<Item = &LabelClass> {
 }
 
 /// A class's name as the pane shows it: Default's own once renamed, else "Default" translated.
-fn shown(c: &Class) -> String {
+pub(crate) fn shown(c: &Class) -> String {
     match c.name {
         None if c.it.name == DEFAULT_LABEL_CLASS => tl!("Default").to_string(),
-        _ => c.it.name.clone(),
+        _ => crate::i18n::shaped(&c.it.name),
     }
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn class_combo(app: &RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, w
         .width(width)
         .show_ui(ui, |ui| {
             for k in extras(l) {
-                if ui.selectable_label(c.name == Some(k.name.as_str()), &k.name).clicked() {
+                if ui.selectable_label(c.name == Some(k.name.as_str()), crate::i18n::shaped(&k.name)).clicked() {
                     choose(ui, app, l, Some(&k.name));
                 }
             }
@@ -511,7 +512,7 @@ fn text_symbol(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         // go runs the command once, so a drag is one undo step.
         let mut size = f64::from(c.it.size);
         let r = ui
-            .add(egui::DragValue::new(&mut size).update_while_editing(false).range(LABEL_SIZE).speed(0.1).suffix(" pt"))
+            .add(egui::DragValue::new(&mut size).update_while_editing(false).range(LABEL_SIZE).speed(0.1).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         let id = l.id;
         crate::ribbon::live_drag(
@@ -602,7 +603,7 @@ fn background(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         let input_label = ui.label(tl!(label));
         let mut v = f64::from(cur);
         let r = ui
-            .add(egui::DragValue::new(&mut v).update_while_editing(false).range(range.clone()).speed(0.05).suffix(" pt"))
+            .add(egui::DragValue::new(&mut v).update_while_editing(false).range(range.clone()).speed(0.05).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         crate::ribbon::live_drag(
             app,
@@ -714,7 +715,7 @@ fn letter_spacing(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     let (lo, hi) = (rustgis_engine::map::layout::MIN_LETTER_SPACING, rustgis_engine::map::layout::MAX_LETTER_SPACING);
     let mut spacing = f64::from(c.it.spacing);
     let r = ui
-        .add(egui::DragValue::new(&mut spacing).update_while_editing(false).range(lo..=hi).speed(0.05).suffix(" pt"))
+        .add(egui::DragValue::new(&mut spacing).update_while_editing(false).range(lo..=hi).speed(0.05).suffix(Unit::TextPt.suffix()))
         .labelled_by(input_label.id);
     let id = l.id;
     crate::ribbon::live_drag(
@@ -762,7 +763,7 @@ fn halo_style(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         let Some(width) = c.it.halo_width else { return };
         let mut w = f64::from(width);
         let r = ui
-            .add(egui::DragValue::new(&mut w).update_while_editing(false).range(HALO_WIDTH).speed(0.05).suffix(" pt"))
+            .add(egui::DragValue::new(&mut w).update_while_editing(false).range(HALO_WIDTH).speed(0.05).suffix(Unit::TextPt.suffix()))
             .labelled_by(input_label.id);
         let id = l.id;
         crate::ribbon::live_drag(
@@ -896,7 +897,7 @@ fn shrink_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, help: &st
                             .speed(0.1)
                             .max_decimals(1)
                             .prefix(format!("{} ", tl!("down to")))
-                            .suffix(" pt"),
+                            .suffix(Unit::TextPt.suffix()),
                     )
                     .labelled_by(boxed.id)
                     .on_hover_text(tl!("The smallest size the label shrinks to."));
@@ -1046,11 +1047,11 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     grid(ui, "square_to", |ui| {
         let input_label = ui.label(tl!("Line layer"));
         egui::ComboBox::from_id_salt("label_pane_square_to")
-            .selected_text(cur.clone())
+            .selected_text(crate::i18n::shaped(&cur))
             .width(180.0)
             .show_ui(ui, |ui| {
                 for name in &lines {
-                    if ui.selectable_label(*name == cur, name).clicked() && *name != cur {
+                    if ui.selectable_label(*name == cur, crate::i18n::shaped(name)).clicked() && *name != cur {
                         let within = to.map(|t| t.within);
                         run(app, "labels.placement", c.params(json!({"to": {"layer": name, "within": within}})));
                     }
@@ -1062,6 +1063,34 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
+/// A weight's box (0 to 10), the pane's and the Label Weights window's (#4562): the new weight once
+/// let go or typed. `key` names the number it edits, so another shown mid-drag drops the drag and
+/// nothing is written until it is let go (#2803). `names` are the widgets that label it.
+pub(crate) fn weight_box(ui: &mut Ui, key: egui::Id, names: &[egui::Id], saved: u8, help: &str) -> Option<u8> {
+    use rustgis_engine::map::symbology::{LABEL_WEIGHT, label_weight};
+    ui.push_id(key, |ui| {
+        let mut v = f64::from(saved);
+        let drag = crate::widgets::Dragged::lend(ui, key.with("drag"), &mut v);
+        let mut r = ui.add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0));
+        for name in names {
+            r = r.labelled_by(*name);
+        }
+        let r = r.on_hover_text(help);
+        (drag.settled(ui, &r, &mut v) && label_weight(v) != saved).then(|| label_weight(v))
+    })
+    .inner
+}
+
+pub(crate) fn weight_help() -> &'static str {
+    tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place.")
+}
+
+pub(crate) fn obstacle_help() -> &'static str {
+    tl!(
+        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
+    )
+}
+
 /// Where labels crowd: every one shown, over the others, rather than some left out; the class's
 /// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
 /// of others; whether it removes duplicates, one label of a text where its features lie closer than
@@ -1070,8 +1099,7 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 /// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
-        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_WEIGHT, callout_reach, label_clearance,
-        label_duplicates, label_weight,
+        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, callout_reach, label_clearance, label_duplicates,
     };
     let id = l.id;
     grid(ui, "crowding", |ui| {
@@ -1087,40 +1115,26 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         }
         ui.end_row();
         let input_label = ui.label(tl!("Weight"));
-        // Scoped to its layer and class: another chosen mid-drag drops the drag, and nothing is
-        // written until it is let go (#2803).
-        ui.push_id(("label_weight", l.instance_id(), c.name), |ui| {
-            let mut v = f64::from(c.it.weight);
-            let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_weight_drag", l.instance_id(), c.name)), &mut v);
-            let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place."));
-            if drag.settled(ui, &r, &mut v) && label_weight(v) != c.it.weight {
-                run(app, "labels.placement", c.params(json!({"weight": label_weight(v)})));
-            }
-        });
+        let key = egui::Id::unique(("label_weight", l.instance_id(), c.name));
+        if let Some(w) = weight_box(ui, key, &[input_label.id], c.it.weight, weight_help()) {
+            run(app, "labels.placement", c.params(json!({"weight": w})));
+        }
         ui.end_row();
         // The layer's features as obstacles (#3526, #3613, #3675), for the layers the engine takes it for, whatever
         // the class shown; 0 is none.
         if l.takes_obstacle_weight() {
             let input_label = ui.label(tl!("Labels keep off this layer: weight"));
-            // As the weight: scoped to its layer, written when let go.
-            ui.push_id(("label_obstacle_weight", l.instance_id()), |ui| {
-                let mut v = f64::from(l.labels.obstacle_weight);
-                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_obstacle_weight_drag", l.instance_id())), &mut v);
-                let r = ui
-                    .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!(
-                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
-                    ));
-                if drag.settled(ui, &r, &mut v) && label_weight(v) != l.labels.obstacle_weight {
-                    run(app, "labels.placement", c.params(json!({"obstacleWeight": label_weight(v)})));
-                }
-            });
+            let key = egui::Id::unique(("label_obstacle_weight", l.instance_id()));
+            if let Some(w) = weight_box(ui, key, &[input_label.id], l.labels.obstacle_weight, obstacle_help()) {
+                run(app, "labels.placement", c.params(json!({"obstacleWeight": w})));
+            }
             ui.end_row();
         }
+        ui.label("");
+        if ui.button(tl!("All weights…")).on_hover_text(tl!("Every label and obstacle weight of the map, in one window.")).clicked() {
+            run(app, "ui.labelWeights", json!({}));
+        }
+        ui.end_row();
         let input_label = ui.label(tl!("Clearance"));
         // As the weight: scoped to its layer and class, written when let go (#2828).
         ui.push_id(("label_clearance", l.instance_id(), c.name), |ui| {
@@ -1133,10 +1147,10 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .range(LABEL_CLEARANCE)
                         .speed(0.1)
                         .max_decimals(1)
-                        .suffix(" pt"),
+                        .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The room this class's labels keep free of other labels."));
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The room this class's labels keep free of other labels."));
             if drag.settled(ui, &r, &mut v) && label_clearance(v) != c.it.clearance {
                 run(app, "labels.placement", c.params(json!({"clearance": label_clearance(v)})));
             }
@@ -1167,10 +1181,11 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                             .speed(1.0)
                             .max_decimals(0)
                             .prefix(format!("{} ", tl!("within")))
-                            .suffix(" pt"),
+                            .suffix(Unit::SymbolPt.suffix()),
                     )
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!("How close two labels of one text may be before the one placed later is left out."));
+                    .labelled_by(input_label.id);
+                let r =
+                    Unit::SymbolPt.hint_with(r, tl!("How close two labels of one text may be before the one placed later is left out."));
                 // An edit that ends in the frame the box changes yields to the box (#2847).
                 if drag.settled(ui, &r, &mut v) && !toggled && label_duplicates(v) != within {
                     run(app, "labels.placement", c.params(json!({"removeDuplicates": label_duplicates(v)})));
@@ -1201,10 +1216,10 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .speed(1.0)
                         .max_decimals(0)
                         .prefix(format!("{} ", tl!("at most")))
-                        .suffix(" pt"),
+                        .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The longest a callout's line may be."));
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The longest a callout's line may be."));
             crate::ribbon::live_drag(
                 app,
                 ui,
@@ -1250,7 +1265,7 @@ fn repeat(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .max_decimals(1)
                         // The space stays out of the key: the whitespace hook strips it from catalog lines.
                         .prefix(format!("{} ", tl!("every")))
-                        .suffix(" pt"),
+                        .suffix(Unit::TextPt.suffix()),
                 )
                 .labelled_by(input_label.id);
             crate::ribbon::live_drag(
@@ -1292,7 +1307,13 @@ fn line_offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         ui.horizontal(|ui| {
             let mut v = f64::from(cur.abs());
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(0.0..=*LABEL_OFFSET.end()).speed(0.1).suffix(" pt"))
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(0.0..=*LABEL_OFFSET.end())
+                        .speed(0.1)
+                        .suffix(Unit::TextPt.suffix()),
+                )
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("How far the label sits from the line, to the text's nearest edge; 0 is on the line."));
             crate::ribbon::live_drag(
@@ -1351,7 +1372,7 @@ fn overrun_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                             .range(LABEL_OVERRUN)
                             .speed(0.5)
                             .max_decimals(1)
-                            .suffix(" pt"),
+                            .suffix(Unit::TextPt.suffix()),
                     )
                     .labelled_by(boxed.id);
                 if drag.settled(ui, &r, &mut v)
@@ -1374,7 +1395,7 @@ fn offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             let input_label = ui.label(tl!(label));
             let mut v = f64::from(cur.get(i).copied().unwrap_or(0.0));
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_OFFSET).speed(0.1).suffix(" pt"))
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_OFFSET).speed(0.1).suffix(Unit::TextPt.suffix()))
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("A label along a line isn't moved."));
             crate::ribbon::live_drag(
@@ -2261,6 +2282,17 @@ mod tests {
         h.run();
         assert_eq!(weights(&h), (3, 5), "nothing moved on either layer");
         assert_eq!(h.state().session.undo_depth(), steps, "nothing to undo");
+    }
+
+    #[test]
+    fn all_weights_opens_the_label_weights_window() {
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Position");
+        assert!(!h.state().ui.label_weights);
+        h.get_by_label("All weights…").click();
+        h.run();
+        assert!(h.state().ui.label_weights);
     }
 
     /// A layer's obstacle weight (#3526, #3613, #3675) is shown and set in Position, under

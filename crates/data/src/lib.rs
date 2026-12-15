@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod dirs;
 pub mod display_marks;
 pub mod dxf;
+pub mod error;
 pub mod esripbf;
 pub mod export;
 pub mod filegdb;
@@ -44,6 +45,8 @@ pub mod ogc;
 pub mod open_guard;
 pub mod osm;
 pub mod overlay;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod package;
 pub mod photo;
 pub mod png;
 #[cfg(not(target_arch = "wasm32"))]
@@ -126,6 +129,23 @@ pub enum DataError {
 pub type Result<T> = std::result::Result<T, DataError>;
 
 impl DataError {
+    /// A known ordinary failure at a typed boundary. Display stays unchanged until an adapter
+    /// explicitly preserves this code; unrelated string wrappers cannot bury a new prefix.
+    pub fn code(&self) -> Option<error::ErrorCode> {
+        match self {
+            Self::Io(error) => error::ErrorCode::of_io(error),
+            _ => None,
+        }
+    }
+
+    /// Add caller context and keep the typed code at the front of an adopted string API.
+    pub fn with_context(&self, context: impl std::fmt::Display) -> String {
+        match self.code() {
+            Some(code) => code.message(format!("{context}: {self}")),
+            None => error::ErrorCode::with_context(&self.to_string(), context),
+        }
+    }
+
     /// A coordinate conversion's error ([`Dataset::in_lonlat`], [`Dataset::hold_in`], …, which
     /// say it in words): [`DataError::Cancelled`] when it stopped for Cancel, else a format error.
     pub fn of_conversion(e: String) -> Self {
@@ -209,6 +229,37 @@ mod unplaced_out_tests;
 #[cfg(test)]
 mod io_text_tests {
     use super::*;
+
+    #[test]
+    fn typed_io_context_codes_the_cause_and_preserves_plain_display_and_source() {
+        use crate::error::ErrorCode as C;
+        use std::io::{Error, ErrorKind as K};
+        for (kind, code) in [
+            (K::NotFound, C::FileNotFound),
+            (K::PermissionDenied, C::PermissionDenied),
+            (K::StorageFull, C::StorageFull),
+            (K::QuotaExceeded, C::StorageFull),
+            (K::ReadOnlyFilesystem, C::ReadOnly),
+            (K::FileTooLarge, C::FileTooLarge),
+            (K::OutOfMemory, C::OutOfMemory),
+        ] {
+            let error = DataError::from(Error::new(kind, "system detail"));
+            assert_eq!(error.code(), Some(code));
+            assert!(C::from_message(&error.to_string()).is_none());
+            let coded = error.with_context("input.geojson");
+            assert_eq!(C::from_message(&coded), Some(code));
+            assert!(coded.contains("input.geojson") && coded.contains("system detail"), "{coded}");
+            assert_eq!(std::error::Error::source(&error).map(ToString::to_string).as_deref(), Some("system detail"));
+        }
+        let unclassified = DataError::from(Error::other("specific cause not provided"));
+        assert_eq!(unclassified.code(), None);
+        assert_eq!(unclassified.with_context("input.geojson"), "input.geojson: i/o: specific cause not provided");
+        let cancelled = Error::other(DataError::Cancelled);
+        assert_eq!(C::of_io(&cancelled), None);
+        let cancelled = DataError::from(cancelled);
+        assert!(matches!(cancelled, DataError::Cancelled));
+        assert_eq!(cancelled.with_context("input.geojson"), "input.geojson: cancelled");
+    }
 
     #[test]
     fn a_failure_of_the_computer_says_what_to_do_and_keeps_the_systems_words() {
@@ -374,6 +425,11 @@ pub struct Features {
     /// are, kept by changes to values and ids, so caches of projected or simplified shapes survive
     /// an attribute edit ([`Features::geometry_key`]).
     shapes: std::sync::Arc<()>,
+    /// The box in longitude/latitude around the geometry's places, with the system they are in
+    /// and the datum grids' generation it was found for, once a pass that converts each of them
+    /// has found it ([`Features::keep_lonlat_extent`]): dropped by any change to a row's geometry
+    /// or to which rows there are, as `shapes` is replaced, so it is never another geometry's.
+    lonlat_extent: std::sync::Arc<std::sync::RwLock<Option<(raster::Crs, u64, Extent)>>>,
     /// The largest id, kept by [`Dataset::push`] and [`Dataset::push_next`] so that building `n`
     /// rows doesn't search them `n` times; `None` (search once) after any other change to the rows.
     max_id: Option<u64>,
@@ -455,6 +511,28 @@ impl Features {
         std::sync::Arc::downgrade(&self.shapes)
     }
 
+    /// Keeps `e`, the box in longitude/latitude of every place of this geometry held in `crs` that
+    /// converts (as [`Dataset::lonlat_extent`] finds it), found by a pass that converted each of
+    /// them anyway (a reader's count of the places it can't give there) and began at datum grid
+    /// generation `generation` ([`raster::crs::grid_generation`]), so the layer's extent doesn't
+    /// convert them all again. Copies share it until one changes a geometry or which rows there
+    /// are, which drops it for that one.
+    pub(crate) fn keep_lonlat_extent(&self, crs: raster::Crs, generation: u64, e: Extent) {
+        // Longitude/latitude geometry is boxed as it is, which needs no keeping. One kept for
+        // another system or other grids is replaced: copies sharing it hold the same geometry.
+        if crs != raster::Crs::LonLat {
+            *self.lonlat_extent.write().unwrap_or_else(|e| e.into_inner()) = Some((crs, generation, e));
+        }
+    }
+
+    /// The box [`Features::keep_lonlat_extent`] kept for this geometry held in `crs`, if any, and
+    /// if no datum grid has arrived since (one changes where places convert to).
+    fn kept_lonlat_extent(&self, crs: raster::Crs) -> Option<Extent> {
+        let generation = raster::crs::grid_generation();
+        let kept = *self.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
+        kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
+    }
+
     /// Each piece of storage the rows hold, so that memory shared between snapshots is counted
     /// once ([`Piece::measure`]).
     pub fn pieces(&self) -> impl Iterator<Item = Piece> + '_ {
@@ -481,8 +559,11 @@ impl Features {
 
     fn table_for_change(&mut self, shapes: bool) -> (&mut Table, impl FnMut(usize) + use<>) {
         // Replaced only when something could tell: a cache's key or a copy holds it.
-        if shapes && std::sync::Arc::get_mut(&mut self.shapes).is_none() {
-            self.shapes = std::sync::Arc::new(());
+        if shapes {
+            if std::sync::Arc::get_mut(&mut self.shapes).is_none() {
+                self.shapes = std::sync::Arc::new(());
+            }
+            self.lonlat_extent = Default::default();
         }
         let t = std::sync::Arc::make_mut(&mut self.table);
         t.changing();
@@ -556,7 +637,13 @@ impl std::fmt::Debug for Features {
 
 impl From<Vec<Feature>> for Features {
     fn from(v: Vec<Feature>) -> Features {
-        Features { table: std::sync::Arc::new(Table::from_rows(v)), shapes: Default::default(), max_id: None, id_floor: 0 }
+        Features {
+            table: std::sync::Arc::new(Table::from_rows(v)),
+            shapes: Default::default(),
+            lonlat_extent: Default::default(),
+            max_id: None,
+            id_floor: 0,
+        }
     }
 }
 
@@ -607,22 +694,62 @@ impl schemars::JsonSchema for Features {
 
 impl<'de> Deserialize<'de> for Features {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Features, D::Error> {
-        let rows = Vec::<Feature>::deserialize(d)?;
-        let width = rows.iter().map(|row| row.attrs.len()).max().unwrap_or(0);
-        let padding = rows.iter().fold(0usize, |n, row| n.saturating_add(width - row.attrs.len()));
+        d.deserialize_seq(RowsVisitor)
+    }
+}
+
+/// Fill columns one part at a time, checking Cancel between parts. A large layer never needs
+/// a second copy of all its cells in row form.
+struct RowsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RowsVisitor {
+    type Value = Features;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of features")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Features, A::Error> {
+        use serde::de::Error as _;
+
         // One anomalously wide row can otherwise multiply a small saved layer into a huge
         // dense table before project repair has a chance to report excess attributes.
         const PADDING_FLOOR: usize = 64 << 20;
         const PADDING_CEILING: usize = 512 << 20;
-        let bytes = padding.saturating_mul(size_of::<Value>());
-        if bytes > PADDING_FLOOR && bytes > memory::planned(PADDING_FLOOR, PADDING_CEILING, 1) {
-            return Err(serde::de::Error::custom(
-                "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
-            ));
-        }
+
         let mut features = Features::default();
-        features.try_extend_read(rows, width).map_err(|_| serde::de::Error::custom("not enough memory to store the layer's rows"))?;
-        Ok(features)
+        let mut width = 0;
+        let mut padding = 0usize;
+        // Worked out once per read, the first time the padding passes the floor.
+        let mut limit = None;
+        loop {
+            let mut part = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(columns::PART));
+            while part.len() < columns::PART {
+                let Some(row) = seq.next_element::<Feature>()? else { break };
+                part.push(row);
+            }
+            if part.is_empty() {
+                return Ok(features);
+            }
+            let last = part.len() < columns::PART;
+            let next_width = part.iter().map(|row| row.attrs.len()).max().unwrap_or(0).max(width);
+            // Widening pads the columns already built as well as the incoming rows. The total
+            // missing-cell count can only grow, so bound it before reserving each part.
+            padding = padding.saturating_add(features.len().saturating_mul(next_width - width));
+            padding = part.iter().fold(padding, |n, row| n.saturating_add(next_width - row.attrs.len()));
+            let bytes = padding.saturating_mul(size_of::<Value>());
+            if bytes > PADDING_FLOOR && bytes > *limit.get_or_insert_with(|| memory::planned(PADDING_FLOOR, PADDING_CEILING, 1)) {
+                return Err(A::Error::custom(
+                    "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
+                ));
+            }
+            features.try_extend_read(part, next_width).map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
+            progress::check().map_err(A::Error::custom)?;
+            if last {
+                return Ok(features);
+            }
+            width = next_width;
+        }
     }
 }
 
@@ -788,20 +915,21 @@ impl Dataset {
     /// What a whole read of a source says of the features it kept as the source holds them
     /// ([`source::Reproject::place`]): how many have a place that can't be given in
     /// longitude/latitude, and whether those that convert come out beyond it, as a file read
-    /// whole says them (#2032 C2f-4b). One pass, each place converted to be checked and none kept,
-    /// looking at Cancel every 256 features; nothing while its coordinates are longitude/latitude
-    /// or its system can't be converted (the map says that).
+    /// whole says them (#2032 C2f-4b). One pass, each place converted to be checked and none kept
+    /// but the layer's box in longitude/latitude ([`Features::keep_lonlat_extent`]), so its extent
+    /// and the Web Mercator notice don't convert them again; looking at Cancel every 256 features;
+    /// nothing while its coordinates are longitude/latitude or its system can't be converted (the
+    /// map says that).
     pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<loss::Note>, String> {
         // A count, none kept: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
         let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Ok(Vec::new()) };
         if to.is_identity() {
             return Ok(Vec::new());
         }
-        let mut places = ReadPlaces::default();
-        for (i, g) in self.features.rows().filter_map(RowRef::geometry).enumerate() {
-            stop_when_asked(i)?;
-            places.count(g, &to);
-        }
+        let generation = raster::crs::grid_generation();
+        let places = ReadPlaces::of(&self.features, &to)?;
+        // The pass converted every place: the layer's box comes from it, not from another.
+        self.features.keep_lonlat_extent(self.coord_crs(), generation, places.all);
         Ok(places.notes(self.coord_crs()).collect())
     }
 
@@ -1201,6 +1329,12 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
                     Ok(t) => (!t.is_identity()).then_some(t),
                     Err(_) => return None,
                 };
+                // Converted, the places counted are those in its box in longitude/latitude, when
+                // one is kept (from its read, [`Features::keep_lonlat_extent`]): none is past
+                // 85.05° when the box isn't, and the pass converting each of them again is
+                // skipped. Without one, the pass itself is cheaper than finding the box first.
+                let within = |b: &Extent| b.is_empty() || (b.min_y >= -MAX_LAT && b.max_y <= MAX_LAT);
+                let none_past = to.is_some() && ds.features.kept_lonlat_extent(ds.coord_crs()).is_some_and(|b| within(&b));
                 let mut count = |c: Coord| {
                     let c = match &to {
                         Some(t) => t.point(c).unwrap_or(Coord::new(f64::NAN, f64::NAN)),
@@ -1208,11 +1342,13 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
                     };
                     moved += usize::from(c.x.is_finite() && c.y.abs() > MAX_LAT)
                 };
-                for g in ds.features.rows().filter_map(|f| f.geometry()) {
-                    if shapefile {
-                        crate::io::shapefile_vertices(g, ds.geometry_type, &mut count);
-                    } else {
-                        g.for_each_coord(&mut count);
+                if !none_past {
+                    for g in ds.features.rows().filter_map(|f| f.geometry()) {
+                        if shapefile {
+                            crate::io::shapefile_vertices(g, ds.geometry_type, &mut count);
+                        } else {
+                            g.for_each_coord(&mut count);
+                        }
                     }
                 }
             }
@@ -1295,12 +1431,18 @@ pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<us
     }
 }
 
+/// The rows a thread of [`ReadPlaces::of`] takes at a time.
+const PLACES_PIECE: usize = 512;
+
 /// Places a reader keeps in the source's system, counted across a whole read.
 #[derive(Default)]
 pub(crate) struct ReadPlaces {
     placed: usize,
     unplaced: usize,
     beyond: usize,
+    /// The box in longitude/latitude of every place that converted, those of features with a
+    /// place that doesn't included, as [`Dataset::lonlat_extent`] finds it.
+    all: Extent,
 }
 
 impl ReadPlaces {
@@ -1314,13 +1456,81 @@ impl ReadPlaces {
         self.record(e, ok);
     }
 
+    /// Counts a feature whose converted places have the box `e`, `ok` when all of them converted.
     pub(crate) fn record(&mut self, e: Extent, ok: bool) {
+        self.all = self.all.union(&e);
         if ok {
             self.placed += 1;
             self.beyond += usize::from(e.beyond_lonlat());
         } else {
             self.unplaced += 1;
         }
+    }
+
+    /// Every feature of `features` counted by `to`, on [`io::conversion_threads`] threads, this
+    /// one among them: each takes the next [`PLACES_PIECE`] rows until none are left, looking at
+    /// Cancel before each piece, and once more after they all finish. The counts and box don't
+    /// depend on which thread counted which row. A thread the OS refuses leaves its share to the
+    /// others; one that panics passes its panic on.
+    pub(crate) fn of(features: &Features, to: &raster::Reprojection) -> std::result::Result<Self, String> {
+        Self::on(features, to, io::conversion_threads(features.len()))
+    }
+
+    /// [`ReadPlaces::of`] on `threads` threads.
+    fn on(features: &Features, to: &raster::Reprojection, threads: usize) -> std::result::Result<Self, String> {
+        let n = features.len();
+        if threads <= 1 || cfg!(target_arch = "wasm32") {
+            let mut places = ReadPlaces::default();
+            for (i, g) in features.rows().filter_map(RowRef::geometry).enumerate() {
+                stop_when_asked(i)?;
+                places.count(g, to);
+            }
+            return Ok(places);
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let stopped = AtomicBool::new(false);
+        let probe = progress::current();
+        let work = || -> std::result::Result<ReadPlaces, String> {
+            let _probe = progress::install(probe.clone());
+            let mut places = ReadPlaces::default();
+            while !stopped.load(Relaxed) {
+                let start = next.fetch_add(PLACES_PIECE, Relaxed);
+                if start >= n {
+                    break;
+                }
+                if let Err(e) = progress::check() {
+                    stopped.store(true, Relaxed);
+                    return Err(e.to_string());
+                }
+                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| features.geometry(i)) {
+                    places.count(g, to);
+                }
+            }
+            Ok(places)
+        };
+        let counted = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+            let mut counted = vec![work()];
+            for h in others {
+                match h.join() {
+                    Ok(r) => counted.push(r),
+                    Err(p) => std::panic::resume_unwind(p),
+                }
+            }
+            counted
+        });
+        // A Cancel that came after the last piece was taken, which no thread may have seen.
+        progress::check().map_err(|e| e.to_string())?;
+        counted.into_iter().try_fold(ReadPlaces::default(), |all, r| {
+            let r = r?;
+            Ok(ReadPlaces {
+                placed: all.placed + r.placed,
+                unplaced: all.unplaced + r.unplaced,
+                beyond: all.beyond + r.beyond,
+                all: all.all.union(&r.all),
+            })
+        })
     }
 
     pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = loss::Note> {
@@ -1394,8 +1604,22 @@ impl Dataset {
 
     /// The box around its features' geometry in longitude/latitude: [`Dataset::extent`] through
     /// [`Dataset::extent_to_lonlat`].
+    ///
+    /// Found once for its geometry: kept by the reader's pass that converted each place
+    /// ([`Features::keep_lonlat_extent`]) or by the first call.
     pub fn lonlat_extent(&self) -> Extent {
-        self.lonlat_extent_of(self.features.rows().filter_map(RowRef::geometry))
+        let crs = self.coord_crs();
+        if let Some(e) = self.features.kept_lonlat_extent(crs) {
+            return e;
+        }
+        let generation = raster::crs::grid_generation();
+        let e = self.lonlat_extent_of(self.features.rows().filter_map(RowRef::geometry));
+        // Not kept when the system can't be converted (empty, as nothing converts), which a later
+        // look should try again.
+        if self.lonlat_conversion().is_ok() {
+            self.features.keep_lonlat_extent(crs, generation, e);
+        }
+        e
     }
 
     /// The box in longitude/latitude around `geometries` (its own): exactly that of their places
@@ -1932,6 +2156,138 @@ impl AreaAmbiguity {
 mod tests {
     use super::*;
 
+    /// Lines held in UTM zone 31N: one at Paris and one from 400 km east to 1e9 m east, whose
+    /// last place has no place in longitude/latitude.
+    fn utm_lines() -> Dataset {
+        let utm = raster::Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        let line = |a: (f64, f64), b: (f64, f64)| Some(Geometry::Line(vec![vec![Coord::new(a.0, a.1), Coord::new(b.0, b.1)]]));
+        ds.push(line((451_000.0, 5_411_000.0), (452_000.0, 5_412_000.0)), vec![]);
+        ds.push(line((400_000.0, 5_300_000.0), (1e9, 5_300_000.0)), vec![]);
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        ds
+    }
+
+    /// A read's pass over a large layer's places counts on several threads what one counts
+    /// alone: the same features placed, unplaced and past longitude/latitude, and the same box.
+    #[test]
+    fn a_large_reads_places_are_counted_as_on_one_thread() {
+        let utm = raster::Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+        for i in 0..20_000u32 {
+            // Every 97th point lies where UTM can't place it.
+            let x = if i % 97 == 0 { 1e9 } else { 400_000.0 + f64::from(i) * 7.0 };
+            ds.push(Some(Geometry::Point(Coord::new(x, 5_300_000.0 + f64::from(i % 500) * 11.0))), vec![]);
+        }
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        let to = ds.lonlat_conversion().map(raster::Reprojection::unnoted).unwrap();
+        let threaded = ReadPlaces::on(&ds.features, &to, 4).unwrap();
+        let mut alone = ReadPlaces::default();
+        for g in ds.features.rows().filter_map(RowRef::geometry) {
+            alone.count(g, &to);
+        }
+        assert_eq!((threaded.placed, threaded.unplaced, threaded.beyond), (alone.placed, alone.unplaced, alone.beyond));
+        assert_eq!((threaded.placed, threaded.unplaced), (19_793, 207));
+        assert_eq!(threaded.all, alone.all);
+    }
+
+    /// The box in longitude/latitude a pass over every place finds now, keeping nothing.
+    fn fresh_lonlat_extent(ds: &Dataset) -> Extent {
+        ds.lonlat_extent_of(ds.features.rows().filter_map(RowRef::geometry))
+    }
+
+    /// A whole read's pass over each place keeps the layer's box in longitude/latitude, so its
+    /// extent doesn't convert every place again: the box a fresh pass finds, the places of a
+    /// feature with one that can't be converted included. A copy shares it; a change to the
+    /// geometry, or the layer's system defined as another, finds it again.
+    #[test]
+    fn a_reads_pass_keeps_the_layers_lonlat_box_until_its_geometry_changes() {
+        let mut ds = utm_lines();
+        let utm = ds.coord_crs();
+        assert_eq!(ds.features.kept_lonlat_extent(utm), None);
+        assert_eq!(ds.kept_unplaced_notes().unwrap().len(), 1, "the far line is said");
+        let kept = ds.features.kept_lonlat_extent(utm).unwrap();
+        assert_eq!(kept, fresh_lonlat_extent(&ds));
+        // The far line's first place, 400 km east (about 1.65°E), is in the box; Paris is east of it.
+        assert!(kept.min_x < 1.7 && kept.max_x > 2.3, "{kept:?}");
+        let copy = ds.clone();
+        assert_eq!(copy.lonlat_extent(), kept);
+
+        ds.features.set_geometry(1, Some(Geometry::Point(Coord::new(500_000.0, 5_000_000.0))));
+        assert_eq!(ds.features.kept_lonlat_extent(utm), None, "a change to a geometry drops it");
+        assert_eq!(ds.lonlat_extent(), fresh_lonlat_extent(&ds));
+        assert_ne!(ds.lonlat_extent(), kept);
+        assert_eq!(copy.lonlat_extent(), kept, "a copy from before the change keeps its own");
+
+        // Another system for the same numbers (Define Projection): not the box kept for UTM.
+        let other = raster::Crs::from_epsg(32632).unwrap();
+        ds.held_in = other;
+        assert_eq!(ds.lonlat_extent(), fresh_lonlat_extent(&ds));
+        assert!(ds.lonlat_extent().min_x > 7.0, "zone 32's central meridian is 9°E");
+
+        // Found with other datum grids than there are now: not taken, and found again for these.
+        let stale = utm_lines();
+        stale.features.keep_lonlat_extent(utm, u64::MAX, Extent::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(stale.features.kept_lonlat_extent(utm), None);
+        assert_eq!(stale.lonlat_extent(), fresh_lonlat_extent(&stale));
+        assert_eq!(stale.features.kept_lonlat_extent(utm), Some(fresh_lonlat_extent(&stale)));
+
+        // Rows added or removed drop it too.
+        let mut rows = utm_lines();
+        rows.lonlat_extent();
+        rows.push(Some(Geometry::Point(Coord::new(600_000.0, 5_600_000.0))), vec![]);
+        assert_eq!(rows.features.kept_lonlat_extent(utm), None, "a row added drops it");
+        assert_eq!(rows.lonlat_extent(), fresh_lonlat_extent(&rows));
+        rows.features.remove_row(2);
+        assert_eq!(rows.features.kept_lonlat_extent(utm), None, "a row removed drops it");
+        assert_eq!(rows.lonlat_extent(), fresh_lonlat_extent(&rows));
+    }
+
+    /// A Shapefile and a GeoPackage read back held in UTM keep the box their read's pass found,
+    /// as a fresh pass finds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_keeps_the_box_its_pass_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = utm_lines();
+        for name in ["lines.shp", "lines.gpkg"] {
+            let path = dir.path().join(name);
+            io::write_path_to(&ds, &path, ds.coord_crs(), &Default::default()).unwrap();
+            let (read, _) = io::read_path(&path).unwrap();
+            assert_eq!(read.coord_crs(), ds.coord_crs(), "{name}");
+            let kept = read.features.kept_lonlat_extent(read.coord_crs());
+            assert_eq!(kept, Some(fresh_lonlat_extent(&read)), "{name}");
+        }
+    }
+
+    #[test]
+    fn saved_rows_widen_an_earlier_part_without_changing_its_values() {
+        let mut rows: Vec<_> = (0..columns::PART)
+            .map(|i| Feature::new(i as u64 + 1, Some(Geometry::Point(Coord::new(i as f64, 2.0))), vec![Value::Int(-3)]))
+            .collect();
+        rows.push(Feature::new(100_000, None, vec![Value::Null, Value::Text("late".into())]));
+        rows.push(Feature::new(100_001, None, vec![]));
+
+        let saved = serde_json::to_string(&rows).unwrap();
+        let features: Features = serde_json::from_str(&saved).unwrap();
+        assert_eq!(features.table.parts().iter().map(|p| p.len()).collect::<Vec<_>>(), [columns::PART, 2]);
+        for row in &mut rows {
+            row.attrs.resize(2, Value::Null);
+        }
+        assert_eq!(serde_json::to_string(&features).unwrap(), serde_json::to_string(&rows).unwrap());
+    }
+
+    #[test]
+    fn saved_rows_bound_padding_when_a_late_row_widens_the_table() {
+        let mut rows = vec![Feature::new(1, None, vec![]); columns::PART];
+        let width = (512 << 20) / (columns::PART * size_of::<Value>()) + 1;
+        rows.push(Feature::new(2, None, vec![Value::Null; width]));
+
+        let saved = serde_json::to_string(&rows).unwrap();
+        let err = serde_json::from_str::<Features>(&saved).unwrap_err();
+        assert!(err.to_string().starts_with("row widths would add too much attribute padding"), "{err}");
+    }
+
     /// A dataset held in another system saves its features there, exactly, with the system
     /// beside them, and reads back held as it was, bit for bit, with no conversion (#2032 C2d):
     /// in UTM, in Robinson and in a system given by its PROJ definition. A window onto a source
@@ -2228,6 +2584,12 @@ mod tests {
         let note = web_mercator_note(&[(&ds, ds.extent())], "out.gpkg");
         assert_eq!(note, web_mercator_said(&[("held", Some(1))], "out.gpkg"));
         assert_eq!(note.and_then(|n| n.loss), Some(loss::LossCode::ChangedPosition));
+        // Within 85.05°, as its kept box in longitude/latitude tells: nothing, though its
+        // northings are far past 85.05 read as degrees.
+        ds.features.remove_row(1);
+        ds.lonlat_extent();
+        assert!(ds.features.kept_lonlat_extent(utm).is_some());
+        assert_eq!(web_mercator_note(&[(&ds, ds.extent())], "out.gpkg"), None);
     }
 
     /// Analysis and measurement read a longitude/latitude dataset as it is: no copy, and the

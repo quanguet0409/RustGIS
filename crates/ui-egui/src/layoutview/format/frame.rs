@@ -3,6 +3,7 @@
 use super::GRID_CRS;
 use super::*;
 use crate::RustGisApp;
+use crate::points::Unit;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
@@ -245,9 +246,10 @@ fn grid_properties(
                     .range(0.0..=MAX_GRID_WIDTH)
                     .speed(0.05)
                     .max_decimals(2)
-                    .suffix(" pt"),
+                    .suffix(Unit::SymbolPt.suffix()),
             )
             .labelled_by(input_label.id);
+        let r = Unit::SymbolPt.hint(r);
         if drag.settled(ui, &r, &mut w) && (w - g.width).abs() > 1e-9 {
             set(app, json!({"width": w}));
         }
@@ -466,6 +468,13 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
         }
         ui.end_row();
     }
+    ui.label("");
+    let mut drawn = !e.kind.hides_graticule();
+    let r = ui.checkbox(&mut drawn, tl!("Map graticule")).on_hover_text(tl!("The map's own graticule, where the map view has it on."));
+    if r.changed() {
+        update(app, json!({"mapGraticule": drawn}));
+    }
+    ui.end_row();
 }
 
 /// A map frame's shape (#3457): a rectangle, circle or ellipse, or the polygons of one of its map's

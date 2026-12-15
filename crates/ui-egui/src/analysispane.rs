@@ -325,11 +325,11 @@ fn heading(ui: &mut Ui, text: &str) {
 
 fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
+        .selected_text(crate::i18n::shaped(value))
         .width(180.0)
         .show_ui(ui, |ui| {
             for o in options {
-                ui.selectable_value(value, o.clone(), o.as_str());
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
             }
         })
         .response
@@ -1754,7 +1754,7 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     for (i, (name, file)) in m.inputs.iter().enumerate() {
         ui.horizontal(|ui| {
             let shown = if *file { std::path::Path::new(name).file_name().and_then(|f| f.to_str()).unwrap_or(name) } else { name };
-            ui.label(format!("{}. {shown}", i + 1)).on_hover_text(name.as_str());
+            ui.label(crate::i18n::shaped(&format!("{}. {shown}", i + 1))).on_hover_text(crate::i18n::shaped(name));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text(tl!("Remove")).clicked() {
                     change = Some((i, None));
@@ -1829,7 +1829,7 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
     });
     ui.horizontal(|ui| {
         let label = ui.label(tl!("Name"));
-        ui.add(egui::TextEdit::singleline(&mut m.name).hint_text(named.as_str()).desired_width(160.0)).labelled_by(label.id);
+        ui.add(egui::TextEdit::singleline(&mut m.name).hint_text(crate::i18n::shaped(&named)).desired_width(160.0)).labelled_by(label.id);
     });
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
@@ -1935,8 +1935,8 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
             for n in rasters {
                 let mut on = f.ticked.contains(n);
                 let date = rustgis_engine::cmd::cube::layer_date(&app.session, n)
-                    .map_or_else(|| tl!("no date in the name").to_string(), |d| rustgis_engine::data::time::format(d, "YYYY-MM-DD"));
-                if ui.checkbox(&mut on, format!("{n}  ({date})")).changed() {
+                    .map_or_else(|| tl_raw!("no date in the name").to_string(), |d| rustgis_engine::data::time::format(d, "YYYY-MM-DD"));
+                if ui.checkbox(&mut on, crate::i18n::shaped(&format!("{n}  ({date})"))).changed() {
                     if on {
                         f.ticked.push(n.clone());
                     } else {
@@ -2348,6 +2348,11 @@ fn load_script(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     let Some(path) = crate::dialogs::pick_open(&["txt"], tl!("Script")) else { return };
+    open_script_path(app, ctx, path);
+}
+
+/// Opens a script file picked from the system's asynchronous picker on the desktop.
+pub(crate) fn open_script_path(app: &mut RustGisApp, ctx: &egui::Context, path: String) {
     // One byte past the limit is enough to refuse it, whatever the file's size.
     let read = std::fs::File::open(&path).and_then(|file| {
         use std::io::Read;
@@ -4823,7 +4828,17 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
-        app.run("project.saveAs", json!({"path": first.join("p.rgis").to_string_lossy()})).unwrap();
+        // Save As writes on a thread of its own too: the project is moved once it lands.
+        let save_as = |app: &mut RustGisApp, path: std::path::PathBuf| {
+            app.run("project.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::exportjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the save never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the save's thread to finish
+            }
+            assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+        };
+        save_as(&mut app, first.join("p.rgis"));
         let layers = app.session.map().layers.len();
         app.run("raster.rasterize", json!({"layer": "Countries", "field": "name", "cellSize": 5, "path": "burned.tif"})).unwrap();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -4831,7 +4846,7 @@ mod tests {
             assert!(std::time::Instant::now() < end, "the run never finished");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the worker to fill its slot
         }
-        app.run("project.saveAs", json!({"path": second.join("p.rgis").to_string_lossy()})).unwrap();
+        save_as(&mut app, second.join("p.rgis"));
         assert!(!land_job(&mut app));
         assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
         assert_eq!(app.session.map().layers.len(), layers + 1);

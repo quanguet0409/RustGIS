@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use rustgis_data::error::ErrorCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_map::color::RampKind;
 use rustgis_map::palette::{RampFormat, read_ramps};
@@ -109,7 +110,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, levels_unread: 0 };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: 0 };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -280,7 +281,7 @@ pub fn commands() -> Vec<C> {
             };
             for st in &steps {
                 if s.registry.get(&st.command).is_none() {
-                    return Err(format!("step '{}' runs an unknown command '{}'", st.title, st.command));
+                    return Err(ErrorCode::UnknownCommand.message(format!("step '{}' runs an unknown command '{}'", st.title, crate::project_log::log_identifier(&st.command))));
                 }
             }
             // A task from the history leaves out the runs it can't replay, and keeps its first
@@ -601,19 +602,19 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
             }
-            if let Some((code, text)) = crate::levels_unread_notice(&m.layers, []) {
+            for (code, text) in crate::style_read_notices(&m.layers, []) {
                 s.notify_loss(code, text);
             }
-            m.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+            m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
         Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
                 // Only its first maps are imported: the levels read elsewhere in it go unsaid.
-                project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+                project.styles.iter_mut().for_each(crate::project::StyleItem::clear_read_counts);
                 let left = project.maps.iter_mut().skip(MAX_IMPORTED_MAPS).chain(project.offline_areas.iter_mut().map(|a| &mut a.data));
-                left.flat_map(|m| m.layers.iter_mut()).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+                left.flat_map(|m| m.layers.iter_mut()).for_each(rustgis_map::Layer::clear_read_counts);
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
                     s.say_read(notice);
@@ -761,10 +762,10 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     }
     // The levels read otherwise of the styles added, not of those left out or replaced; said once.
     let added = |t: &StyleItem| names.contains(&t.name.to_ascii_lowercase());
-    if let Some((code, text)) = crate::levels_unread_notice([], s.project.styles.iter().filter(|t| added(t))) {
+    for (code, text) in crate::style_read_notices([], s.project.styles.iter().filter(|t| added(t))) {
         s.notify_loss(code, text);
     }
-    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| t.levels_unread = 0);
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(crate::project::StyleItem::clear_read_counts);
     names.len()
 }
 
@@ -818,6 +819,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             transparency: l.transparency,
             // A style keeps the layer's renderer: its levels, not the layer's own fills' or outlines'.
             levels_unread: l.levels_unread.in_renderer,
+            stroke_repairs: l.stroke_reads.renderer,
         })
         .collect();
     if items.is_empty() {
@@ -1197,6 +1199,7 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
     parts.push("history.json".to_string(), history)?;
     let mut files = std::collections::HashSet::new();
     let mut unplaced = (0usize, Vec::new());
+    let mut renames = rustgis_data::io::FieldRenames::default();
     for (_, l) in gp_result_layers(s) {
         // Names that clean up to the same file name get a number.
         let base = safe(&l.name);
@@ -1214,12 +1217,16 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
             lost = rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map_err(|e| e.to_string())?;
             Ok(())
         })?;
+        renames.add_geojson(&l.dataset);
         if lost > 0 {
             unplaced.0 += lost;
             unplaced.1.push(l.name.clone());
         }
     }
     let archive = parts.zip()?;
+    if let Some(note) = renames.geojson_note("Geoprocessing package") {
+        s.say(note);
+    }
     if let Some(said) = rustgis_data::unplaced_note("Geoprocessing package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);
     }
@@ -1333,7 +1340,13 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
                 st.command
             ));
         }
-        let spec = *s.registry.get(&st.command).ok_or_else(|| format!("step {} runs an unknown command '{}'", i + 1, st.command))?;
+        let spec = *s.registry.get(&st.command).ok_or_else(|| {
+            ErrorCode::UnknownCommand.message(format!(
+                "step {} runs an unknown command '{}'",
+                i + 1,
+                crate::project_log::log_identifier(&st.command)
+            ))
+        })?;
         // As when run directly, a step naming a layer is checked against that layer.
         if st.params.get("layer").is_some()
             && let Ok(id) = s.layer_id(&st.params)
@@ -1343,7 +1356,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         // And a step naming a standalone table, against that table.
         let blocked = s.check_conditions(&spec, &st.params).0.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if let Some(why) = blocked {
-            return Err(format!("step {} ({}): {why}", i + 1, st.title));
+            return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
         }
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1351,7 +1364,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
             s.invoke(op, crate::policy::Txn::Shared)
         }))
         .unwrap_or_else(|payload| Err(crate::bug(&st.command, payload.as_ref())))
-        .map_err(|e| format!("step {} ({}): {e}", i + 1, st.title))?;
+        .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)))?;
         done.push(json!({"step": i, "title": st.title, "result": r}));
     }
     // An undo step only when a step edited ([`Session::shared_step`]); run inside a script, the
