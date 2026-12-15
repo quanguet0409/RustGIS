@@ -262,10 +262,10 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   dangle tolerance on the ground; there, a feature with a place that can't be given in
   longitude/latitude (one far past where its layer's own system reaches) is left out of the check,
   and a notice names the rules and counts them. An error at a place that can't be given in
-  listed with its features but has no place for the Error Inspector to zoom to (in
-  `topology.validate`'s answer, `located` is false and `lon` and `lat` are null), and a notice
-  counts them. A rule that left a feature out is said to be checked incompletely, since its
-  neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
+  longitude/latitude is listed with its features but has no place for the Error Inspector to
+  zoom to (in `topology.validate`'s answer, `located` is false and `lon` and `lat` are null),
+  and a notice counts them. A rule that left a feature out is said to be checked incompletely,
+  since its neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
   On the desktop the check runs in the background, so the map stays in use: the status bar
   shows **Error Inspector** with its progress and **Cancel**, and a check that can be cancelled
   takes any amount of work (a gaps rule first joins all its polygons in one step, which

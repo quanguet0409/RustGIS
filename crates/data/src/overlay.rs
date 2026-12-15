@@ -173,8 +173,8 @@ fn adapter<'a>(pts: impl Iterator<Item = &'a Point> + Clone) -> Adapter {
         .unwrap_or_else(|| Adapter::with_iter_conservative(pts))
 }
 
-/// Runs `rule` on paths of finite coordinates, using `i64` (2^59 steps across the extent) when
-/// `fine` is true and the extent fits the `i64` coordinate budget, otherwise `i32`.
+/// Runs `rule` on paths of finite coordinates, using `i64` (about 2^59 steps from the middle to
+/// either side) when `fine` is true and the extent fits its coordinate budget, otherwise `i32`.
 fn overlay_with(
     mut subject: Vec<Vec<Point>>,
     mut clip: Vec<Vec<Point>>,
@@ -210,8 +210,8 @@ fn overlay(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, rule: OverlayRule, f
     overlay_with(subject, clip, rule, fill, false)
 }
 
-/// Intersection of `a` and `b` on an `i64` grid (`2^59` steps across the extent), avoiding `i32`
-/// grid-rounding slivers across continent-scale polygons.
+/// Intersection of `a` and `b` on an `i64` grid (about `2^59` steps from the middle to either
+/// side), avoiding `i32` grid-rounding slivers across continent-scale polygons.
 pub fn intersection_fine(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> MultiPolygon<f64> {
     overlay_with(paths(&a.0), paths(&b.0), OverlayRule::Intersect, FillRule::EvenOdd, true)
 }
@@ -278,12 +278,11 @@ fn offset_scale(pts: impl Iterator<Item = Point>, delta: f64) -> Option<f64> {
     if !(half.is_finite() && half > 0.0) {
         return None;
     }
-    // Keep the offset bounds well inside `i64`'s 61-bit coordinate budget while resolving `delta`
-    // to 1024 grid steps (so bands just past `2 * delta` survive rounding while bands below it are
-    // still eroded away; falling back if `delta` is finer than the grid can express).
-    let want = (delta / 1024.0).recip();
-    let cap = (2.0_f64.powi(56)) / (half + 2.0 * delta);
-    let scale = want.min(cap);
+    // Use the finest grid inside the existing coordinate budget. A fixed number of cells per
+    // radius can round a band just above `2 * delta` down to the erosion diameter and erase it.
+    // The offset bounds stay well inside `i64`'s 61-bit coordinate budget; fall back if even this
+    // grid cannot express `delta`.
+    let scale = (2.0_f64.powi(56)) / (half + 2.0 * delta);
     (scale.is_normal() && (delta * scale) >= 1.0).then_some(scale)
 }
 
@@ -323,7 +322,8 @@ pub fn open(mp: &MultiPolygon<f64>, half_width: f64) -> MultiPolygon<f64> {
         // sub-underflow rings receive the right winding.
         for (idx, pts) in shape.iter_mut().enumerate() {
             let area = double_area(pts);
-            if if idx > 0 { area > 0.0 } else { area < 0.0 } {
+            let wrong_winding = if idx > 0 { area > 0.0 } else { area < 0.0 };
+            if wrong_winding {
                 pts.reverse();
             }
         }
@@ -407,8 +407,8 @@ where
     union_all_with(polys, false)
 }
 
-/// [`union_all`] on an `i64` grid (`2^59` steps across the extent), avoiding `i32` grid-rounding
-/// pinholes across large polygons.
+/// [`union_all`] on an `i64` grid (about `2^59` steps from the middle to either side), avoiding
+/// `i32` grid-rounding pinholes across large polygons.
 pub fn union_all_fine<'a, P>(polys: P) -> MultiPolygon<f64>
 where
     P: IntoIterator<Item = &'a Polygon<f64>>,

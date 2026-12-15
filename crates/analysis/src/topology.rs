@@ -261,6 +261,7 @@ const MAX_BOW_SPLITS: u8 = 20;
 const MAX_DENSIFY_SPLITS: usize = 1_000_000;
 const MAX_LAYER_DENSIFY_SPLITS: usize = 8_000_000;
 
+/// Projects lon/lat for analysis-only edge tests independently of the installed run plane.
 fn to_plane_gc(c: Coord) -> geo::Coord<f64> {
     let m = lonlat_to_plane(c);
     geo::Coord { x: m.x, y: m.y }
@@ -2377,8 +2378,8 @@ mod tests {
             assert_eq!(gaps(&proj_ds, &[0, 1]).errors.len(), 1, "1.95 mm × 2,048 m gap must survive at 2,097 km extent");
 
             // Near the 1 mm boundary over a 524,288 m span (`i32` step ≈ 0.488 mm), ordinary-grid
-            // rounding could shrink a 1.1 mm band below 1 mm; switching to `i64` past `0.05 mm`
-            // keeps both overlaps and gaps intact.
+            // rounding could shrink a 1.1 mm band below 1 mm. Fine overlays keep both overlaps
+            // and gaps intact.
             let mut near_ov = Dataset::new("po", GeometryType::Polygon, vec![]);
             near_ov.push(
                 Some(Geometry::Polygon(vec![vec![vec![
@@ -2405,10 +2406,11 @@ mod tests {
             );
             assert_eq!(gaps(&near_gap, &[0]).errors.len(), 1, "1.1 mm × 2,048 m gap in 524 km extent");
 
-            // Tight 1.001 mm vs 0.999 mm classification at both 32,768 m (`i32` step ≈ 0.0305 mm,
+            // Near-1 mm classification, including 1.0001 mm bands the old opening grid erased,
+            // at both 32,768 m (`i32` step ≈ 0.0305 mm,
             // which previously widened 0.999 mm past 1 mm) and 524,288 m extents.
             for span in [32_768.0, 524_288.0] {
-                for (width, expected) in [(0.000999, 0usize), (0.001001, 1usize)] {
+                for (width, expected) in [(0.000999, 0usize), (0.0010001, 1usize), (0.001001, 1usize)] {
                     let mut ov_ds = Dataset::new("bo", GeometryType::Polygon, vec![]);
                     ov_ds.push(
                         Some(Geometry::Polygon(vec![vec![vec![
