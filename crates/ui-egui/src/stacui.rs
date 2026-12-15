@@ -3088,6 +3088,20 @@ mod tests {
         assert!(!downloadable(&nameless) && downloadable(&public));
     }
 
+    /// The button and Command Search run the download through the app: on a thread, with progress
+    /// and Cancel, not holding the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_runs_off_the_window() {
+        let mut app = RustGisApp::with_sample();
+        // As in the running app, which works off the window.
+        app.reads_off_frame = true;
+        let folder = std::env::temp_dir().join(format!("rustgis-ui-stac-download-{}", std::process::id()));
+        let params = serde_json::json!({"items": [{"url": "http://127.0.0.1:9/item.json"}], "folder": folder});
+        let started = app.run("stac.download", params).unwrap();
+        assert!(started["started"].is_string() && app.export_job.is_some(), "{started}");
+    }
+
     #[test]
     fn switched_off_dates_and_cloud_limit_are_not_sent() {
         let mut st = State { from: "2024-06-01".into(), to: "2024-06-30".into(), ..State::default() };

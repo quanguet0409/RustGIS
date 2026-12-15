@@ -223,7 +223,7 @@ mod desktop {
             || (device.len() == 4
                 && (device.starts_with("COM") || device.starts_with("LPT"))
                 && device.ends_with(|c: char| c.is_ascii_digit()));
-        let digest: String = Sha256::digest(href.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+        let digest: String = Sha256::digest(href.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         (format!("{}{whole}_{digest}.{extension}", if reserved { "_" } else { "" }), cut)
     }
 
@@ -238,13 +238,13 @@ mod desktop {
 
         #[test]
         fn names_stay_inside_the_folder_and_tell_items_apart() {
-            // The readable part, and the eight hex digits of the address between it and the extension.
+            // The readable part, and the sixteen hex digits of the address between it and the extension.
             let parts = |id: &str, href: &str, media: &str| {
                 let (name, cut) = file_name(id, href, media);
                 assert!(!cut, "{name}");
                 let (stem, extension) = name.rsplit_once('.').unwrap();
                 let (stem, digest) = stem.rsplit_once('_').unwrap();
-                assert!(digest.len() == 8 && digest.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+                assert!(digest.len() == 16 && digest.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
                 format!("{stem}.{extension}")
             };
             assert_eq!(parts("T1", "https://x.org/a/B04.tif?sig=1", ""), "T1_B04.tif");
@@ -257,10 +257,10 @@ mod desktop {
             // A long stem is cut, the id before it kept whole.
             let stem = "s".repeat(300);
             let (long, cut) = file_name("item-7", &format!("https://x.org/{stem}.tif"), "");
-            assert!(cut && long.starts_with("item-7_sss") && long.len() == MAX_NAME + 13, "{long}");
+            assert!(cut && long.starts_with("item-7_sss") && long.len() == MAX_NAME + 21, "{long}");
             // The limit is in bytes, and falls between characters.
             let (wide, cut) = file_name(&"é".repeat(200), "https://x.org/b.tif", "");
-            assert!(cut && wide.len() <= MAX_NAME + 13, "{wide}");
+            assert!(cut && wide.len() <= MAX_NAME + 21, "{wide}");
             for (name, _) in [file_name("a\\b:c", "https://x.org/%2e%2e%5cq.tif", ""), file_name("", "", "")] {
                 assert!(!name.contains(['/', '\\', ':']), "{name}");
             }
