@@ -189,6 +189,10 @@ mod desktop {
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
         let bytes = cache::download_blocking_with_origin_within(&url, cache::MAX_DOWNLOAD, FILE_WAIT, &[], ceiling).map_err(fail)?.bytes;
+        // Kept, an empty file would count as downloaded on every later run.
+        if bytes.is_empty() {
+            return Err(fail(format!("the server sent no bytes for its {key} asset")));
+        }
         rustgis_data::io::write_atomic(&path, &bytes).map_err(|e| fail(e.to_string()))?;
         Ok((path, false, cut))
     }

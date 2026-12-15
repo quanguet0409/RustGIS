@@ -17047,7 +17047,7 @@ fn serve_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sy
 }
 
 /// Serves a STAC item `<id>.json` for each id, its `data` asset `<id>.tif` beside it holding the
-/// id's bytes; returns the base address and the paths asked for.
+/// id's bytes (none for the id `empty`); returns the base address and the paths asked for.
 fn serve_stac_items(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut files = Vec::new();
     for id in ids {
@@ -17055,7 +17055,8 @@ fn serve_stac_items(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Ve
             "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
             "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff", "roles": ["data"]}}});
         files.push((format!("/{id}.json"), item.to_string().into_bytes()));
-        files.push((format!("/{id}.tif"), id.as_bytes().to_vec()));
+        let held = if *id == "empty" { Vec::new() } else { id.as_bytes().to_vec() };
+        files.push((format!("/{id}.tif"), held));
     }
     serve_files(files)
 }
@@ -17089,6 +17090,11 @@ fn stac_download_saves_each_items_asset() {
     let empty = dir.join("none").join("deeper");
     let why = s.run("stac.download", &json!({"items": [url("gone")], "folder": empty})).unwrap_err();
     assert!(why.contains("nothing was downloaded") && !dir.join("none").exists(), "{why}");
+    // An empty answer is a failure, not a file to keep.
+    let (base, _) = serve_stac_items(&["empty"]);
+    let nothing = dir.join("nothing");
+    let why = s.run("stac.download", &json!({"items": [{"url": format!("{base}/empty.json")}], "folder": nothing})).unwrap_err();
+    assert!(why.contains("sent no bytes") && !nothing.exists(), "{why}");
     // A name too long for a file is cut, and said.
     let long = "n".repeat(170);
     let (base, _) = serve_stac_items(&[&long]);
