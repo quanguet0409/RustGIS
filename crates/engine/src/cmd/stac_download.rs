@@ -41,7 +41,7 @@ mod desktop {
     use super::*;
     use crate::cmd::{b, ps};
     use crate::render::rustgis_tiles::address::Reach;
-    use crate::render::rustgis_tiles::{cache, stac};
+    use crate::render::rustgis_tiles::{cache, logins, stac};
 
     /// The most items one download takes.
     const MAX_ITEMS: usize = 500;
@@ -177,8 +177,7 @@ mod desktop {
         let fail = |e: String| (Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let (key, href) = item.asset_href(given.get("asset").and_then(Value::as_str).or(asset)).map_err(fail)?;
-        let lower = href.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        if !is_web_href(&href) {
             return Err(fail(format!("its {key} asset is not at a web address")));
         }
         let media = item.pick(Some(&key)).map(|a| a.media_type.clone()).unwrap_or_default();
@@ -186,6 +185,10 @@ mod desktop {
         let path = folder.join(name);
         if path.is_file() {
             return Ok((path, true, cut));
+        }
+        // Refuse a dangling symlink or directory rather than writing through or removing it on cancel.
+        if path.symlink_metadata().is_ok() {
+            return Err(fail(format!("{} already exists and is not a regular file", path.display())));
         }
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let url = crate::service_logins::fetch_url(anonymous, &signed);
@@ -197,6 +200,12 @@ mod desktop {
         }
         rustgis_data::io::write_atomic(&path, &bytes).map_err(|e| fail(e.to_string()))?;
         Ok((path, false, cut))
+    }
+
+    /// Whether `href` (or its unwrapped `rustgis-login:` address) is an http(s) web address.
+    pub(super) fn is_web_href(href: &str) -> bool {
+        let lower = logins::inner(href).to_ascii_lowercase();
+        lower.starts_with("https://") || lower.starts_with("http://")
     }
 
     /// A file name for an item's asset, from text that is hostile: the address's last part, with
@@ -270,6 +279,16 @@ mod desktop {
             for (name, _) in [file_name("a\\b:c", "https://x.org/%2e%2e%5cq.tif", ""), file_name("", "", "")] {
                 assert!(!name.contains(['/', '\\', ':']), "{name}");
             }
+        }
+
+        #[test]
+        fn web_href_accepts_upper_case_and_login_bound_schemes() {
+            assert!(is_web_href("https://example.org/a.tif"));
+            assert!(is_web_href("HTTP://example.org/a.tif"));
+            let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://example.org", "HTTPS://example.org/a.tif").unwrap();
+            assert!(is_web_href(&bound));
+            assert!(!is_web_href("s3://bucket/a.tif"));
+            assert!(!is_web_href("rustgis-login:0123456789abcdef:19:https://example.org:s3://bucket/a.tif"));
         }
     }
 }

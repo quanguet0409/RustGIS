@@ -2259,6 +2259,7 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     // Read once, before the cards borrow the state; an unreadable preference offers none.
     #[cfg(not(target_arch = "wasm32"))]
     let saved_formulas = crate::stacformula::saved(app);
+    let mut asset_picked: Option<(String, String, String)> = None;
     // A window starts from its last size: without a floor the list would get egui's 64 px back.
     let tall = (app.ui.stac.items.len() as f32 * 96.0 + if app.ui.stac.details.is_some() { 200.0 } else { 0.0 }).min(440.0);
     egui::ScrollArea::vertical().max_height(440.0).min_scrolled_height(tall).show(ui, |ui| {
@@ -2317,6 +2318,7 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                 zoom = Some(i);
                             }
                             if let Some(key) = st.chosen.get_mut(i) {
+                                let prev = key.clone();
                                 egui::ComboBox::from_id_salt(("stac_asset", i))
                                     .selected_text(key.clone())
                                     .width(90.0)
@@ -2329,6 +2331,9 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                                     })
                                     .response
                                     .on_hover_text(tl!("Asset"));
+                                if *key != prev {
+                                    asset_picked = Some((item.collection.clone(), item.id.clone(), key.clone()));
+                                }
                             }
                             if ui.button(tl!("Add")).clicked() {
                                 add = Some(i);
@@ -2430,6 +2435,9 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
             });
         }
     });
+    if let Some((collection, id, picked)) = asset_picked {
+        sync_chosen(&mut app.ui.stac, &collection, &id, &picked);
+    }
     // The document an asset came from is kept before Details can close it in this same frame, so
     // the asset is still held to that document's reach.
     let from_document = asset.as_ref().and_then(|_| document_source(app));
@@ -2527,6 +2535,19 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let st = &app.ui.stac;
         let params = download_params(&st.items, &st.chosen, &st.ticked, &folder);
         app.ui.stac.error = app.run("stac.download", params).err();
+    }
+}
+
+/// Keeps the chosen asset in sync across duplicate cards sharing `(collection, id)`.
+fn sync_chosen(st: &mut State, collection: &str, id: &str, picked: &str) {
+    for (j, item) in st.items.iter().enumerate() {
+        if item.collection == collection
+            && item.id == id
+            && item.assets.iter().any(|a| a.key == picked)
+            && let Some(slot) = st.chosen.get_mut(j)
+        {
+            *slot = picked.to_string();
+        }
     }
 }
 
@@ -3101,9 +3122,20 @@ mod tests {
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
-        // A repeated item is included once.
-        let p_dup = download_params(&[public.clone(), public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        // A repeated item is included once, and duplicate cards stay in sync when an asset is picked.
+        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked.clone()], &chosen, &ticked, "tiles");
         assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
+        let mut dup = public.clone();
+        let mut red = dup.assets[0].clone();
+        red.key = "red".into();
+        dup.assets.push(red);
+        let mut st = State::default();
+        set_items(&mut st, vec![dup.clone(), dup.clone()]);
+        st.ticked.insert((dup.collection.clone(), dup.id.clone()));
+        sync_chosen(&mut st, &dup.collection, &dup.id, "red");
+        assert_eq!(st.chosen, ["red", "red"]);
+        let synced = download_params(&st.items, &st.chosen, &st.ticked, "tiles");
+        assert_eq!(synced["items"][0]["asset"], "red");
         // A local item with no address of its own can't be read again, so it can't be ticked.
         let mut nameless = json_test_item(true);
         nameless.origin_reach = Reach::Local;
