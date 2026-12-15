@@ -685,11 +685,12 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                         st.formula = None;
                     }
                     st.counted = true;
-                    set_items(st, items);
+                    let received = items.len();
+                    let dropped = set_items(st, items);
                     let n = st.items.len().to_string();
                     // Logical order until the line is whole: `fmt` puts a finished message in display
                     // form, so it runs once, over the count and the note together.
-                    let count = match matched.filter(|m| !refused && *m as usize > st.items.len()) {
+                    let count = match matched.filter(|m| !refused && *m as usize > received) {
                         Some(m) => {
                             i18n::fmt_raw("Showing {n} of {m} items (narrow the search for others)", &[("n", &n), ("m", &m.to_string())])
                         }
@@ -711,6 +712,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                             tl!("The next page link was refused: it points where this search may not read, so only this page is loaded.");
                         st.info = Some(i18n::fmt("{count}. {note}", &[("count", st.info.as_deref().unwrap_or(&count)), ("note", note)]));
                     }
+                    note_repeats(&mut st.info, dropped);
                     st.searched_area = st.asked_area;
                     show_footprints(app);
                 }
@@ -816,8 +818,8 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
     if walk.skipped() > 0 {
         app.session.notify(links_unusable(walk.skipped()), false);
     }
-    let (complete, reads, failed, cut, refused, skipped) =
-        (walk.complete(), walk.reads, walk.failed, walk.cut, walk.refused(), walk.skipped());
+    let (complete, reads, failed, cut, refused, skipped, received) =
+        (walk.complete(), walk.reads, walk.failed, walk.cut, walk.refused(), walk.skipped(), walk.items().len());
     let st = &mut app.ui.stac;
     st.details = None;
     st.json = None;
@@ -827,7 +829,7 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
         st.formula = None;
     }
     st.counted = true;
-    set_items(st, walk.into_items());
+    let dropped = set_items(st, walk.into_items());
     let n = st.items.len().to_string();
     // Refused and skipped links have their own notices above: the stops they don't say come first.
     st.info = Some(if complete {
@@ -837,9 +839,9 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
             "Showing {n} items (stopped after reading {r} documents: pick a catalog further down)",
             &[("n", &n), ("r", &reads.to_string())],
         )
-    } else if failed > 0 && st.items.len() < 50 {
+    } else if failed > 0 && received < 50 {
         i18n::fmt("Showing {n} items ({f} documents couldn't be read)", &[("n", &n), ("f", &failed.to_string())])
-    } else if cut && st.items.len() < 50 {
+    } else if cut && received < 50 {
         i18n::fmt("Showing {n} items (some catalogs were too deep or too large to read: pick a catalog further down)", &[("n", &n)])
     } else if refused == 1 {
         i18n::fmt("Showing {n} items (1 catalog link was refused)", &[("n", &n)])
@@ -852,6 +854,7 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
     } else {
         i18n::fmt("Showing {n} items (more match: narrow the search)", &[("n", &n)])
     });
+    note_repeats(&mut st.info, dropped);
     st.searched_area = st.asked_area;
     show_footprints(app);
 }
@@ -1295,14 +1298,33 @@ pub(crate) fn switch_api(st: &mut State, url: &str) {
     keep_preset_sort_for_its_api(st);
 }
 
+/// Appends a notice to `info` when [`set_items`] hid repeated `(collection, id)` results.
+fn note_repeats(info: &mut Option<String>, dropped: usize) {
+    if dropped == 0 {
+        return;
+    }
+    let note = if dropped == 1 {
+        tl!("1 repeated result was shown once").to_string()
+    } else {
+        i18n::fmt("{d} repeated results were shown once", &[("d", &dropped.to_string())])
+    };
+    *info = Some(match info.take() {
+        Some(existing) => i18n::fmt("{existing}. {note}", &[("existing", &existing), ("note", &note)]),
+        None => note,
+    });
+}
+
 /// Lists `items` in place of what was listed, keeping one card per `(collection, id)` so ticks
-/// and asset choices never conflict, each with its default asset chosen. The ticks go with the old
-/// list: another one's item of the same collection and id wasn't ticked.
-fn set_items(st: &mut State, items: Vec<stac::Item>) {
+/// and asset choices never conflict, each with its default asset chosen, and returning how many
+/// repeats were omitted. The ticks go with the old list: another one's item of the same
+/// collection and id wasn't ticked.
+fn set_items(st: &mut State, items: Vec<stac::Item>) -> usize {
     st.ticked.clear();
+    let received = items.len();
     let mut seen = std::collections::HashSet::new();
     st.items = items.into_iter().filter(|i| seen.insert((i.collection.clone(), i.id.clone()))).collect();
     st.chosen = st.items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
+    received - st.items.len()
 }
 
 /// Forgets what was listed for the last API or catalog, and what is still on its way from it: a
@@ -3107,17 +3129,18 @@ mod tests {
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
         assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
         // A repeated item is included once, and `set_items` displays one card per `(collection, id)`
-        // even when duplicates differ in assets.
-        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked.clone()], &chosen, &ticked, "tiles");
+        // even when duplicates differ in assets, reporting how many repeats it hid.
+        let p_dup = download_params(&[public.clone(), public.clone(), local.clone(), unticked], &chosen, &ticked, "tiles");
         assert_eq!(p_dup["items"].as_array().unwrap().len(), 2, "{p_dup}");
         let mut alt = public.clone();
         let mut red = alt.assets[0].clone();
         red.key = "red".into();
         alt.assets.push(red);
         let mut st = State::default();
-        set_items(&mut st, vec![public.clone(), alt]);
+        assert_eq!(set_items(&mut st, vec![public.clone(), alt]), 1);
         assert_eq!(st.items.len(), 1);
         assert_eq!(st.chosen, ["visual"]);
+        assert_eq!(set_items(&mut st, vec![public.clone(), local]), 0);
         // A local item with no address of its own can't be read again, so it can't be ticked.
         let mut nameless = json_test_item(true);
         nameless.origin_reach = Reach::Local;
