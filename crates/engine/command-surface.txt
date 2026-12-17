@@ -211,7 +211,7 @@ labels.fonts search?
 labels.lock on?
 labels.move layer? class? feature? row? to
 labels.pause on?
-labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? obstacleWeight? clearance? removeDuplicates? callout? guide?
+labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? guide?
 labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?
 labels.style layer? class? size? color? halo? haloColor? haloWidth? spacing? stretch? bold? italic? font? background? wrapChar? wrapLength? lineAlign?
@@ -253,6 +253,7 @@ layer.glow layer? spread? blur? color? opacity? off?
 layer.group layer? group before?
 layer.groupClasses layer? values label?
 layer.indent layer?
+layer.invertPolygons layer? on
 layer.invertRamp layer?
 layer.lightShadow layer? lighting? shadows?
 layer.lineStrokes layer? strokes value? index? other?
@@ -260,6 +261,7 @@ layer.loadAll layer?
 layer.marker layer? shape? char? font? image? size?
 layer.markerRotation layer? field counterclockwise?
 layer.mask layer? mask
+layer.mergeFeatures layer? on
 layer.move layer? to
 layer.moveDown layer?
 layer.moveUp layer?
@@ -315,6 +317,7 @@ layout.series layout? layer nameField? frame? margin? off?
 layout.seriesPage layout? page
 layout.seriesRefresh layout?
 layout.update layout? element x? y? w? h? name? visible? locked? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? labels? classLabels? hiddenClasses? oneRow? columns? textSize? showLayerNames? patchWidth? patchHeight? patchShape? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? orientation? ticks? tickSide? reverse? style? fill? outline? radius? width? dash? dir? head? angle? length? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? map? scale? center? bearing? pitch? grid? extentIndicator? extentNumbers? mapGraticule? shape? points? border? section? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? barOutline? hideLabels? form? percent? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? image? svg? path? background? shadow?
+lidar.grid input grid? cellSize? radius
 locator.find locator? text limit? zoom?
 map.activate name
 map.addTiles url kind? name? bounds? attribution? minZoom? maxZoom? tileSize? singleImage? tms? subdomains? layers? styleLayers? opacity? blend? resampling? overlay? top? replace? id? view? start? end? unit? interval? dates? legend? connection? anonymous?
@@ -456,6 +459,7 @@ project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?
 project.logCommands on?
+project.needsAttention
 project.new name?
 project.newTemplate path name?
 project.open path

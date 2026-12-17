@@ -1319,3 +1319,199 @@ fn exports_report_missing_glyphs_for_named_text() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn output_missing_parent_keeps_code_through_command_and_background() {
+    use rustgis_data::error::ErrorCode as C;
+    let dir = Files::new();
+    for command in ["share.exportLayer", "share.exportRaster", "project.saveAs", "project.exportLog"] {
+        let path = dir.path().join("missing").join(match command {
+            "project.saveAs" => "out.rgis",
+            "project.exportLog" => "out.jsonl",
+            "share.exportRaster" => "out.tif",
+            _ => "out.geojson",
+        });
+        let params = json!({"path": path, "layer": if command == "share.exportRaster" { "Grid" } else { "Places" }, "cog": true});
+        let mut s = places();
+        if command == "share.exportRaster" {
+            use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+            let raster = Raster::new(
+                "Grid",
+                1,
+                1,
+                vec![vec![1.0]],
+                GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 },
+                Crs::LonLat,
+                None,
+                ColorHint::Gray,
+                "Float32",
+            )
+            .unwrap();
+            s.map_mut().add_raster("Grid", rustgis_map::raster::RasterLayer::from_path(raster, "grid.tif"));
+        }
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(C::from_message(&error), Some(C::FileNotFound), "{command}: {error}");
+        {
+            assert!(error.split_once("\n\n").unwrap().0.contains("Choose an existing output folder"), "{command}: {error}");
+            assert!(error.contains(&path.to_string_lossy().to_string()), "{error}");
+        }
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::cmd::exports::runs_in_background(command).is_some() {
+            let run = crate::cmd::exports::export_start(&mut s, command, &params).unwrap();
+            let started = run.started();
+            let done = run.run(&rustgis_analysis::control::Control::new());
+            let error = crate::cmd::exports::export_land(&mut s, started, done).unwrap_err();
+            assert_eq!(C::from_message(&error), Some(C::FileNotFound), "{command}: {error}");
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_file_output_retains_storage_code_and_history() {
+    use rustgis_data::error::ErrorCode;
+    let dir = Files::new();
+    let mut s = places();
+    let path = dir.path().join("missing").join("out.pmtiles");
+    let params = json!({"tool":"vectorToPmtiles", "params":{"input":"Places", "minZoom":0,"maxZoom":0,"output":path}});
+    let error = s.run("gp.run", &params).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains("Choose an existing output folder"), "{error}");
+    assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+    assert!(!path.exists());
+    let history = s.project.gp_history.last().unwrap();
+    assert!(!history.ok);
+    assert_eq!(history.messages.last().unwrap(), &error);
+    let directory = dir.path().join("blocked.pmtiles");
+    std::fs::create_dir(&directory).unwrap();
+    let mut blocked = params.clone();
+    blocked["params"]["output"] = json!(directory);
+    let error = s.run("gp.run", &blocked).unwrap_err();
+    // Linux reports directory replacement as an unclassified write refusal.
+    #[cfg(target_os = "linux")]
+    assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+    assert_eq!(error.matches(directory.to_str().unwrap()).count(), 1, "{error}");
+    assert_eq!(s.project.gp_history.last().unwrap().messages.last().unwrap(), &error);
+    assert!(directory.is_dir());
+    let accepted = dir.path().join("out.pmtiles");
+    let mut params = params;
+    params["params"]["output"] = json!(accepted);
+    s.run("gp.run", &params).unwrap();
+    assert!(accepted.exists());
+    assert!(s.project.gp_history.last().unwrap().ok);
+}
+
+#[test]
+fn terminal_atomic_outputs_keep_storage_code_and_state() {
+    use rustgis_data::error::ErrorCode;
+    let dir = Files::new();
+    let mut s = places();
+    s.run("time.set", &json!({"start":"2020-01-01", "end":"2020-01-02", "unit":"day"})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds":1})).unwrap();
+    for (command, file) in [
+        ("share.webStyle", "style.json"),
+        ("time.export", "time.zip"),
+        ("map.exportOrbit", "orbit.zip"),
+        ("animation.export", "animation.zip"),
+        ("offline.package", "field.rgisfield"),
+    ] {
+        let path = dir.path().join("missing").join(file);
+        let before = serde_json::to_value(&s.project).unwrap();
+        let undo = s.history_position();
+        let mark = s.notice_mark();
+        let params = json!({"path":path,"layer":"Places","width":64,"height":64,"frames":2,"fps":1});
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
+        assert!(error.split_once("\n\n").unwrap().0.contains("Choose an existing output folder"), "{error}");
+        assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{command}: project rollback");
+        assert_eq!(s.history_position(), undo, "{command}: undo");
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.starts_with("Shared ")), "{command}: no success");
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::cmd::exports::runs_in_background(command).is_some() {
+            let run = crate::cmd::exports::export_start(&mut s, command, &params).unwrap();
+            let started = run.started();
+            let done = run.run(&rustgis_analysis::control::Control::new());
+            let error = crate::cmd::exports::export_land(&mut s, started, done).unwrap_err();
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
+            assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+            assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{command}: background rollback");
+            assert_eq!(s.history_position(), undo);
+        }
+        assert!(!path.exists());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let path = dir.path().join("style.json");
+    s.run("share.webStyle", &json!({"path":path,"layer":"Places"})).unwrap();
+    assert!(path.is_file());
+    assert_eq!(s.project.shared.len(), 1);
+}
+
+#[test]
+fn surface_outputs_keep_storage_code_without_output() {
+    use rustgis_data::error::ErrorCode;
+    let dir = Files::new();
+    let (mut s, layer) = super::block_model::blocked();
+    for (command, file) in [("map.exportBlock", "block.glb"), ("imagery.mesh", "surface.obj")] {
+        let path = dir.path().join("missing").join(file);
+        let before = serde_json::to_value(&s.project).unwrap();
+        let undo = s.history_position();
+        let error = s.run(command, &json!({"path":path,"layer":layer,"texture":256})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
+        assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!(s.history_position(), undo);
+        assert!(error.split_once("\n\n").unwrap().0.contains("Choose an existing output folder"), "{error}");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn upload_storage_errors_distinguish_input_and_output() {
+    use rustgis_data::error::ErrorCode;
+    let dir = Files::new();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let mut s = places();
+    s.run("share.dataStore", &json!({"name":"output", "path":store})).unwrap();
+    let source = dir.path().join("source.txt");
+    let error = s.run("share.upload", &json!({"path":source})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert_eq!(error.matches(source.to_str().unwrap()).count(), 1, "{error}");
+    assert!(!error.contains("Choose an existing output folder"), "input failure: {error}");
+    assert!(s.project.shared.is_empty());
+    std::fs::write(&source, "kept").unwrap();
+    std::fs::remove_dir(&store).unwrap();
+    let error = s.run("share.upload", &json!({"path":source})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains("Choose an existing output folder"), "output failure: {error}");
+    assert!(error.contains(store.join("source.txt").to_str().unwrap()), "{error}");
+    assert!(s.project.shared.is_empty());
+    std::fs::create_dir(&store).unwrap();
+    s.run("share.upload", &json!({"path":source})).unwrap();
+    assert_eq!(std::fs::read_to_string(store.join("source.txt")).unwrap(), "kept");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn upload_copy_failure_removes_destination_and_keeps_both_paths() {
+    let dir = Files::new();
+    let source = dir.path().join("source");
+    let store = dir.path().join("store");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    let mut s = places();
+    s.run("share.dataStore", &json!({"path":store})).unwrap();
+    let error = s.run("share.upload", &json!({"path":source})).unwrap_err();
+    let destination = store.join("source");
+    assert!(error.contains(&format!("copying {} to {}", source.display(), destination.display())), "{error}");
+    assert_eq!(error.matches(source.to_str().unwrap()).count(), 1, "{error}");
+    assert_eq!(error.matches(destination.to_str().unwrap()).count(), 1, "{error}");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), None, "{error}");
+    assert!(!destination.exists());
+    assert!(s.project.shared.is_empty());
+}

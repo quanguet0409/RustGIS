@@ -815,6 +815,9 @@ struct Form {
     /// The opening [`Form::entering`] replaced while it was still open: its last text can arrive
     /// after the next field was opened, and still belongs in its own field.
     replaced: Option<Entering>,
+    /// Openings retired when a feature was saved: their late text stays out of the next feature,
+    /// and a late change that missed the save is said once.
+    retired: Vec<Retired>,
     /// The id of a late opening whose text was said not to be kept: it is said once.
     late_said: Option<String>,
     /// How many times the system's text field was opened: each opening's id is its own.
@@ -863,12 +866,7 @@ fn follow_capture(app: &mut RustGisApp, ctx: &egui::Context) {
     let saved = capture_completed(app, &write, answer);
     if current && state.shown == Some(write.instance) {
         if saved {
-            state.values.clear();
-            state.vertices.clear();
-            state.photos.clear();
-            state.entering = None;
-            // A replaced field's late text belongs to the saved feature, not the next one.
-            state.replaced = None;
+            state.saved();
         } else {
             // Selection may have moved while saving: retain this draft on its own layer.
             state.layer = Some(write.instance);
@@ -918,6 +916,20 @@ struct Entering {
     field: String,
 }
 
+/// A text-field opening retired when a feature was saved: its late text belongs to the saved
+/// feature and cannot enter the next one, and a change that missed the save is said once.
+#[derive(Clone, Debug, PartialEq)]
+struct Retired {
+    /// The id it was opened with ([`entry_id`]).
+    id: String,
+    /// The field's name.
+    field: String,
+    /// What the form held for `field` when the feature was saved.
+    saved: String,
+    /// Whether a late change for this opening has already been reported.
+    said: bool,
+}
+
 impl Form {
     /// The form for the layer `instance`: what was typed or drawn for another layer is dropped,
     /// so one layer's text never goes into another's field of the same name, nor its vertices
@@ -942,9 +954,39 @@ impl Form {
     /// what follows it let go. What an earlier opening sends (its close, arriving after the field
     /// was opened again) belongs to no field here. The last text of an opening replaced by the
     /// next one goes in its own field when that is another field still there; otherwise, and for
-    /// text of an opening this form no longer knows, it is said once.
+    /// text of an opening this form no longer knows, it is said once. An opening retired when a
+    /// feature was saved never fills the next one, and a late change that missed the save is said
+    /// once.
     fn take_typed(&mut self, app: &mut RustGisApp, typed: Vec<Typed>) {
         for typed in typed {
+            if let Some(pos) =
+                self.retired.iter().position(|r| matches!(&typed, Typed::Text { id, .. } | Typed::Closed { id, .. } if *id == r.id))
+            {
+                match typed {
+                    Typed::Text { id, text } => {
+                        if let Some(retired) = self.retired.get_mut(pos)
+                            && !retired.said
+                            && text != retired.saved
+                        {
+                            retired.said = true;
+                            if self.late_said.as_deref() != Some(id.as_str()) {
+                                self.late_said = Some(id);
+                                app.session.notify(
+                                    i18n::fmt(
+                                        "What was typed for {field} wasn't kept: the feature was saved while it was typed.",
+                                        &[("field", retired.field.as_str())],
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    Typed::Closed { .. } => {
+                        self.retired.remove(pos);
+                    }
+                }
+                continue;
+            }
             if let Some(old) =
                 self.replaced.clone().filter(|r| matches!(&typed, Typed::Text { id, .. } | Typed::Closed { id, .. } if *id == r.id))
             {
@@ -1003,6 +1045,27 @@ impl Form {
     fn has_field(&self, app: &RustGisApp, opened: &Entering) -> bool {
         let here = capture_layer(app, self).filter(|t| t.instance == opened.instance && self.shown == Some(t.instance));
         here.and_then(|t| app.session.map().layer(t.id)).is_some_and(|l| l.dataset.field_index(&opened.field).is_some())
+    }
+
+    /// The form after a feature was saved, however the save was answered: nothing of the saved
+    /// feature stays for the next one. The field still open and the one it replaced are retired so
+    /// their late text cannot enter the next feature, and a late change that missed the save is
+    /// said once.
+    fn saved(&mut self) {
+        const MAX_RETIRED: usize = 8;
+        for entry in [self.entering.take(), self.replaced.take()].into_iter().flatten() {
+            let saved =
+                if self.shown == Some(entry.instance) { self.values.get(&entry.field).cloned().unwrap_or_default() } else { String::new() };
+            self.retired.retain(|r| r.id != entry.id);
+            self.retired.push(Retired { id: entry.id, field: entry.field, saved, said: false });
+        }
+        if self.retired.len() > MAX_RETIRED {
+            let drop_count = self.retired.len() - MAX_RETIRED;
+            self.retired.drain(..drop_count);
+        }
+        self.values.clear();
+        self.vertices.clear();
+        self.photos.clear();
     }
 }
 
@@ -1567,8 +1630,7 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
             edit_sheet(app, ui, t, &target, &mut state, picked, cross, width);
         } else if target.kind == GeometryType::Point {
             if action(ui, t, tl!("Add Point Here"), width, true, true) && fresh && add_point(app, target.id, &state) {
-                state.values.clear();
-                state.photos.clear();
+                state.saved();
             }
         } else {
             let placed = state.vertices.len();
@@ -1602,9 +1664,7 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
                     && let Some(shape) = geometry(target.kind, &state.vertices)
                     && add_feature(app, target.id, &state, shape)
                 {
-                    state.values.clear();
-                    state.vertices.clear();
-                    state.photos.clear();
+                    state.saved();
                 }
             });
         }
@@ -2666,6 +2726,145 @@ mod tests {
         assert_eq!((held.app.session.project.active_map, held.app.session.active_layout), (1, None));
     }
 
+    #[test]
+    fn coded_toasts_keep_the_original_diagnostic_reachable() {
+        use egui_kittest::kittest::Queryable;
+        for (size, touch_shell) in [(Vec2::new(360.0, 760.0), true), (Vec2::new(800.0, 360.0), true), (Vec2::new(1280.0, 720.0), false)] {
+            let mut app = RustGisApp::with_sample();
+            app.chrome = touch_shell.then_some(chrome);
+            let original = format!(
+                "[error.memory-budget-exceeded] The output grid is too large.\n\nline 2: original input and workspace details\n{}",
+                "Retained diagnostic context\n".repeat(100) + "Unique diagnostic tail beyond the history limit"
+            );
+            let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let captured = copied.clone();
+            assert!(original.len() > rustgis_data::diagnostics::MAX_MESSAGE_BYTES);
+            app.session.notify(original.clone(), true);
+            app.session.notify("A later informational notice", false);
+            assert!(app.session.diagnostics.records().iter().all(|r| !r.message.contains("Unique diagnostic tail")));
+            let mut h = egui_kittest::Harness::builder().with_size(size).with_max_steps(12).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                    ui.ctx().output(|output| {
+                        for command in &output.commands {
+                            if let egui::OutputCommand::CopyText(text) = command {
+                                captured.borrow_mut().push(text.clone());
+                            }
+                        }
+                    });
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("The output grid is too large.");
+            assert!(h.query_by_label_contains("original input and workspace details").is_none());
+            if !touch_shell {
+                // The desktop leads to Messages, which cuts a message this long.
+                h.get_by_label("Show in Messages");
+                assert!(h.query_by_label("Technical details").is_none());
+                h.get_by_label("Copy whole message").click();
+                h.run();
+                assert!(copied.borrow().iter().any(|text| text == &original), "copy keeps the complete original diagnostic");
+                continue;
+            }
+            assert!(h.query_by_label("Show in Messages").is_none());
+            assert!(h.get_by_label("Technical details").rect().height() >= TARGET);
+            h.get_by_label("Technical details").click();
+            h.run();
+            h.get_by_label(original.as_str());
+            let copy = h.get_by_label("Copy diagnostics").rect();
+            assert!(copy.height() >= TARGET);
+            let map = h.state().map.view_rect.unwrap().0;
+            assert!(map.contains_rect(copy), "copy control {copy:?} must stay over the map {map:?}");
+            h.get_by_label("Copy diagnostics").click();
+            h.run();
+            assert!(copied.borrow().iter().any(|text| text == &original), "copy keeps the complete original diagnostic");
+            // An expanded toast remains available after the ordinary six-second expiry.
+            h.remove_cursor();
+            h.run_steps(30);
+            h.get_by_label(original.as_str());
+        }
+    }
+
+    #[test]
+    fn expanded_toast_survives_a_rendering_pause_until_collapsed() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(chrome);
+        app.session.notify("[error.memory-budget-exceeded] The output grid is too large.\n\nOriginal diagnostic", true);
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(360.0, 760.0)).with_max_steps(12).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.get_by_label("Copy diagnostics");
+        h.remove_cursor();
+        let resumed = h.ctx.input(|i| i.time) + 10.0;
+        h.input_mut().time = Some(resumed);
+        h.run();
+        h.get_by_label("Copy diagnostics");
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.remove_cursor();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run();
+        assert!(h.query_by_label("Technical details").is_none());
+    }
+
+    #[test]
+    fn expanded_toast_ownership_is_bounded_without_losing_kept_details() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(chrome);
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(360.0, 760.0)).with_max_steps(12).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        for n in 0..8 {
+            h.state_mut().session.notify(
+                format!("[error.memory-budget-exceeded] Output {n} is too large.\n\n{}", "Original diagnostic context\n".repeat(100)),
+                true,
+            );
+            h.run();
+            h.get_all_by_label("Technical details").next().unwrap().click();
+            h.run();
+            h.remove_cursor();
+            h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+            h.run();
+            assert_eq!(h.state().map.toasts.len(), (n + 1).min(3), "expired owners must release their full strings");
+            assert!(h.state().map.toasts.iter().all(|t| t.details_open && t.details.is_some()));
+            assert!(h.state().map.toasts.iter().filter_map(|t| t.details.as_ref()).map(String::len).sum::<usize>() <= 3 * 8192);
+        }
+        assert_eq!(h.state().map.toasts.first().unwrap().text, "Output 5 is too large.");
+        let kept: Vec<u64> = h.state().map.toasts.iter().map(|t| t.id).collect();
+        for n in 0..3 {
+            h.state_mut().session.notify(format!("Later information {n}"), false);
+        }
+        h.run();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run();
+        assert_eq!(h.state().map.toasts.iter().map(|t| t.id).collect::<Vec<_>>(), kept);
+        h.get_by_label("Copy diagnostics");
+        for _ in 0..3 {
+            h.get_all_by_label("Technical details").next().unwrap().click();
+            h.run();
+            h.remove_cursor();
+            h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+            h.run();
+        }
+        assert!(h.state().map.toasts.is_empty());
+    }
+
     /// Toasts stand above the map's foot, as many of them as fit there, never over the sheet.
     #[test]
     fn toasts_stand_over_the_map_and_off_the_sheet() {
@@ -3375,6 +3574,112 @@ mod tests {
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("What was typed for note wasn't kept: Capture no longer adds to its layer"), "{said:?}");
+    }
+
+    /// A feature saved at once leaves the form as one saved later does: the late text of the
+    /// field still open (or replaced) is not put in the next feature, unchanged late text stays
+    /// quiet, and changed late text is reported once.
+    #[test]
+    fn late_text_after_a_feature_saved_at_once_is_not_kept_for_the_next() {
+        use egui_kittest::kittest::Queryable;
+
+        // 1. Add Point Here (immediate point save) with an open field and a replaced field.
+        let mut app = RustGisApp::with_sample();
+        let cities = target(&mut app, GeometryType::Point);
+        run(&mut app, "edit.addField", json!({"layer": cities.id, "name": "note", "type": "text"}));
+        run(&mut app, "edit.addField", json!({"layer": cities.id, "name": "memo", "type": "text"}));
+        let open = Entering { id: entry_id(cities.instance, 0, 0), instance: cities.instance, field: "note".into() };
+        let prev = Entering { id: entry_id(cities.instance, 1, 1), instance: cities.instance, field: "memo".into() };
+        let before = app.session.map().layer(cities.id).unwrap().dataset.features.len();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(411., 914.))
+            .build_ui_state(|ui, app: &mut RustGisApp| chrome(app, ui), app);
+        let ctx = h.ctx.clone();
+        set_sheet(&ctx, Sheet::Capture);
+        set_form(
+            &ctx,
+            Form {
+                shown: Some(cities.instance),
+                entering: Some(open.clone()),
+                replaced: Some(prev.clone()),
+                values: [("note".into(), "Lan".into()), ("memo".into(), "M1".into())].into(),
+                ..Form::default()
+            },
+        );
+        h.run_steps(2);
+        h.get_by_label("Add Point Here").click();
+        h.run_steps(1);
+        assert_eq!(h.state().session.map().layer(cities.id).unwrap().dataset.features.len(), before + 1);
+        let state = form(&ctx);
+        assert!(state.values.values().all(String::is_empty) && state.vertices.is_empty() && state.photos.is_empty());
+        assert!(state.entering.is_none() && state.replaced.is_none());
+
+        // Unchanged late text stays quiet and does not enter the next draft.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lan".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        assert!(h.state().session.notices_since(mark).is_empty());
+
+        // Changed late text for the open field is reported once, even across multiple events.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lantern".into() });
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lantern!".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for note wasn't kept: the feature was saved while it was typed.");
+
+        // Changed late text for the replaced field is also reported once and kept out of the draft.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: prev.id.clone(), text: "M2".into() });
+        h.state_mut().typed.push(Typed::Closed { id: open.id, failed: None });
+        h.state_mut().typed.push(Typed::Closed { id: prev.id, failed: None });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        assert!(form(&ctx).retired.is_empty());
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for memo wasn't kept: the feature was saved while it was typed.");
+
+        // 2. Finish Line (immediate line save) also retires the open text field and reports late text.
+        let mut app = RustGisApp::with_sample();
+        let rivers = target(&mut app, GeometryType::Polyline);
+        run(&mut app, "edit.addField", json!({"layer": rivers.id, "name": "note", "type": "text"}));
+        app.session.active_layer = Some(rivers.id);
+        let open = Entering { id: entry_id(rivers.instance, 0, 0), instance: rivers.instance, field: "note".into() };
+        let before = app.session.map().layer(rivers.id).unwrap().dataset.features.len();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(411., 914.))
+            .build_ui_state(|ui, app: &mut RustGisApp| chrome(app, ui), app);
+        let ctx = h.ctx.clone();
+        set_sheet(&ctx, Sheet::Capture);
+        set_form(
+            &ctx,
+            Form {
+                shown: Some(rivers.instance),
+                vertices: vec![(10.0, 45.0), (10.1, 45.1)],
+                entering: Some(open.clone()),
+                values: [("note".into(), "Lan".into())].into(),
+                ..Form::default()
+            },
+        );
+        h.run_steps(2);
+        h.get_by_label("Finish Line").click();
+        h.run_steps(1);
+        assert_eq!(h.state().session.map().layer(rivers.id).unwrap().dataset.features.len(), before + 1);
+        assert!(form(&ctx).vertices.is_empty() && form(&ctx).entering.is_none());
+
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id, text: "Lantern".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for note wasn't kept: the feature was saved while it was typed.");
     }
 
     /// The system's text field sends its last text after the next field was opened in its place:

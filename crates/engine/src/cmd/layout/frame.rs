@@ -4,17 +4,27 @@ use super::*;
 
 /// A map frame's `shape` as `p` gives it: a rectangle (none given), circle, ellipse, a polygon or
 /// lasso of `points` in the frame's unit square, or the polygons of a layer of the frame's map
-/// that a `where` picks (#3457), an object `{"layer", "where"?}`.
-pub(in crate::cmd::layout) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
+/// that a `where` picks (#3457), grown by a `buffer` of millimetres on the page (shrunk when it is
+/// negative), an object `{"layer", "where"?, "buffer"?}`.
+pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
     if let Some(o) = p.get("shape").and_then(Value::as_object) {
         let layer = o.get("layer").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
-        let layer = layer.ok_or("shape is {\"layer\": name, \"where\"?: filter} when it is an object, and this one names no layer")?;
+        let layer = layer
+            .ok_or("shape is {\"layer\": name, \"where\"?: filter, \"buffer\"?: mm} when it is an object, and this one names no layer")?;
         let filter = match o.get("where") {
             None | Some(Value::Null) => None,
             Some(Value::String(w)) => Some(w.trim()).filter(|w| !w.is_empty()).map(str::to_string),
             Some(_) => return Err("a frame shape's where is a filter's text".into()),
         };
-        return Ok(FrameShape::Layer { layer: layer.to_string(), filter });
+        let most = rustgis_map::layout::MAX_FRAME_SHAPE_BUFFER;
+        let buffer = match o.get("buffer") {
+            None | Some(Value::Null) => 0.0,
+            Some(b) => b
+                .as_f64()
+                .filter(|b| b.abs() <= most)
+                .ok_or_else(|| format!("a frame shape's buffer is millimetres on the page, from -{most} (inward) to {most} (outward)"))?,
+        };
+        return Ok(FrameShape::Layer { layer: layer.to_string(), filter, buffer });
     }
     Ok(match given_name(p, "shape", "rectangle, circle, ellipse, polygon or lasso, or {\"layer\": name}")?.unwrap_or("rectangle") {
         "rectangle" => FrameShape::Rectangle,
@@ -43,33 +53,26 @@ pub(in crate::cmd::layout) fn frame_shape(p: &Value) -> Result<FrameShape, Strin
 }
 
 /// Says why the map frame `id` of the layout `li`, shaped by a layer's polygons (#3457), is drawn
-/// as its rectangle, when its map gives it none to take, as a draw of it notes
-/// ([`rustgis_render::layout::unshaped_reason`]); else what thinning their outline left out, as
-/// for a block cut to them. Polygons that lie outside the frame are said as it is drawn.
+/// as its rectangle, when its map gives it none to take, as a draw of it notes; else what thinning
+/// their outline left out ([`rustgis_render::layout::frame_shape_lost`]). Polygons that lie outside
+/// the frame, or are thinned at its scale, are said as it is drawn.
 ///
 /// Runs on the UI thread with the command, as `map.terrain` reads a block's polygons: one pass
 /// over the layer's rows and each picked ring's corners once, with no progress or Cancel, kept
-/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited.
+/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited; and
+/// a second when those polygons are all too narrow for that outline, kept for them too.
 pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u32) {
     let Some(e) = s.project.layouts.get(li).and_then(|l| l.element(id)) else { return };
-    let ElementKind::MapFrame { map, shape: FrameShape::Layer { layer, filter }, .. } = &e.kind else { return };
+    let ElementKind::MapFrame { map, shape: FrameShape::Layer { .. }, .. } = &e.kind else { return };
     let Some(m) = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return };
     let name = if e.name.trim().is_empty() { "Map Frame" } else { e.name.as_str() };
-    let said = if m.projection.is_globe() {
-        Err("a frame on a globe isn't shaped by polygons yet".to_string())
-    } else {
-        match rustgis_render::terrain::Outline::of(m, layer, filter.as_deref()) {
-            Some(o) => Ok(crate::cmd::view::outline_simplified(layer, &o, "map frame")),
-            None => Err(rustgis_render::layout::unshaped_reason(m, layer, filter.as_deref())),
-        }
-    };
+    let Some(said) = rustgis_render::layout::frame_shape_lost(m, e) else { return };
     let (code, said) = match said {
         Err(why) => (
             rustgis_data::loss::LossCode::ChangedFrameShape,
             format!("{name}: the map frame is drawn as its rectangle, not shaped by the layer's polygons: {why}"),
         ),
-        Ok(Some(lost)) => (rustgis_data::loss::LossCode::ApproximatedFrameShape, format!("{name}: {lost}")),
-        Ok(None) => return,
+        Ok(lost) => (rustgis_data::loss::LossCode::ApproximatedFrameShape, format!("{name}: {lost}")),
     };
     s.notify_loss(code, said.into());
 }
@@ -197,7 +200,8 @@ pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid,
             return Err(format!("crs: at most {} characters", rustgis_map::layout::MAX_GRID_CRS));
         }
         Some(Value::String(c)) => {
-            let crs = rustgis_data::raster::Crs::parse(c.trim()).map_err(|e| format!("crs: {e}"))?;
+            let crs =
+                rustgis_data::raster::Crs::parse_coded(c.trim()).map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "crs"))?;
             if crs.is_geographic() {
                 return Err(format!(
                     "crs: {} is geographic; a measured grid needs a projected system (a graticule draws degrees)",
@@ -206,7 +210,10 @@ pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid,
             }
             g.crs = Some(c.trim().to_string());
         }
-        Some(_) => return Err("crs must be a coordinate system (EPSG:25832, WKT or a PROJ string), or \"\"".into()),
+        Some(_) => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter
+                .message("crs must be a coordinate system (EPSG:25832, WKT or a PROJ string), or \"\""));
+        }
     }
     if let Some(v) = b(p, "short") {
         g.short = v;

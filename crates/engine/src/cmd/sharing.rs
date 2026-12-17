@@ -550,7 +550,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     if !s.project.shared.iter().any(|i| i.path == path) {
         make_room(s)?;
     }
-    rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+    rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
     s.retain_written_notices(written);
     let t = now();
     let shared = &mut s.project.shared;
@@ -716,18 +716,19 @@ fn upload(s: &mut Session, p: &Value) -> CmdResult {
     // create_new is the real guard (the check above only gives a clearer message): the file is
     // created new, never through an existing file or link. A copy that fails part way is removed,
     // so a retry can write it.
-    let from = rustgis_data::provenance::open(src).map_err(|e| format!("{src}: {e}"))?;
+    let from = rustgis_data::provenance::open(src).map_err(|e| rustgis_data::DataError::Io(e).with_context(src))?;
     if !from.metadata().is_ok_and(|m| m.len() <= MAX_UPLOAD) {
         return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
     }
     let mut from = std::io::Read::take(from, MAX_UPLOAD);
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let mut to =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
     let bytes = match std::io::copy(&mut from, &mut to) {
         Ok(n) => n,
         Err(e) => {
             drop(to);
             let _ = std::fs::remove_file(&dest);
-            return Err(format!("{src}: {e}"));
+            return Err(super::exports::data_error(&rustgis_data::DataError::Io(e), format!("copying {src} to {}", dest.display())));
         }
     };
     let t = now();
@@ -1040,15 +1041,26 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
             format!("{}'s style labels every feature with its Default class; its label classes' SQL clauses aren't in it.", l.name)
         })
     };
-    // Its expressions have no MapLibre equivalent written for them.
-    let by = (l.labels.default.visible && !no_field && !l.labels.default.by.is_empty()).then(|| {
-        format!(
-            "{}'s style labels with the Default class's field and text symbol ({}); its label expressions aren't in it.",
-            l.name, l.labels.default.field
-        )
+    // Its expressions and its priority (#4826) have no MapLibre equivalent written for them. The
+    // priority of another class it draws is lost too.
+    let ranked = l.labels.in_order().any(|c| c.visible && c.priority.is_some());
+    let lost = match (l.labels.default.by.is_empty(), !ranked) {
+        (true, true) => None,
+        (false, true) => Some("its label expressions aren't in it"),
+        (true, false) => Some("its label priority isn't in it"),
+        (false, false) => Some("its label expressions and priority aren't in it"),
+    };
+    let by = lost.filter(|_| l.labels.default.visible && !no_field).map(|lost| {
+        format!("{}'s style labels with the Default class's field and text symbol ({}); {lost}.", l.name, l.labels.default.field)
     });
-    for text in text.into_iter().chain(by) {
-        s.notify(text, false);
+    // A priority lost has its code, in the notice that says it: with no labels in the style, the first.
+    let no_labels = !l.labels.default.visible || no_field;
+    for (text, says_it) in [(text, no_labels), (by, true)] {
+        match text {
+            Some(text) if ranked && says_it => s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into()),
+            Some(text) => s.notify(text, false),
+            None => {}
+        }
     }
 }
 

@@ -406,10 +406,13 @@ fn a_package_the_disk_has_no_room_for_is_refused_before_anything_is_written() {
     assert!(e.contains("Sample.ppkx: unpacking needs") && e.contains(dirs::PACKAGES_ENV), "{e}");
     assert_eq!(names(dir.path()), ["Sample.ppkx"], "not even the packages folder");
     // On a large disk the spare is 5% of it.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 100 * gib))));
-    assert!(unpack(&package).unwrap_err().to_string().contains("5.0 GiB of which is kept spare"));
+    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 60 * gib))));
+    assert!(unpack(&package).unwrap_err().to_string().contains("3.0 GiB of which is kept spare"));
+    // On a very large disk, no more than 4 GiB: a small package on a 2 TB disk with 12 GiB free.
+    DISK_SPACE.with(|d| d.set(Some((bytes + 3 * gib, 2048 * gib))));
+    assert!(unpack(&package).unwrap_err().to_string().contains("4.0 GiB of which is kept spare"));
     // With room, it unpacks.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 6 * gib, 100 * gib))));
+    DISK_SPACE.with(|d| d.set(Some((bytes + 12 * gib, 2048 * gib))));
     let unpacked = unpack(&package);
     DISK_SPACE.with(|d| d.set(None));
     assert!(!unpacked.unwrap().reused);
@@ -815,4 +818,429 @@ fn hostile_bytes_never_panic_or_leave_a_folder() {
         }
         assert!(in_packages(dir.path()).is_empty(), "round {round}");
     }
+}
+
+/// A folder of `files` (empty ones; a name ending in `/` a folder).
+fn folder_of(files: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for f in files {
+        let path = dir.path().join(f);
+        if f.ends_with('/') {
+            fs::create_dir_all(&path).unwrap();
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
+    let dir = folder_of(&[
+        "esriinfo/item.pkinfo",
+        "esriinfo/thumbnail/thumbnail.png",
+        "commondata/shared.gdb/a00000001.gdbtable",
+        "commondata/userdata/towns.shp",
+        "commondata/userdata/towns.dbf",
+        "commondata/userdata/towns.shx",
+        "commondata/userdata/towns.shp.xml",
+        "commondata/userdata/notes.txt",
+        "commondata/userdata/lookup.dbf",
+        "p20/old.aprx",
+        "p20/chile.gdb/a00000001.gdbtable",
+        "p30/chile.aprx",
+        "p30/chile.mapx",
+        "p30/chile.gdb/a00000001.gdbtable",
+        "p30/rasters/dem.tif",
+        "p30/rasters/dem.tif.aux.xml",
+        "p30/rasters/photo.jpg",
+        "p30/tools.atbx",
+        "p30/styles/house.stylx",
+        "other/stray.shp",
+    ]);
+    let found = contents(dir.path()).unwrap();
+    let items: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(
+        items,
+        [
+            "commondata/shared.gdb",
+            "commondata/userdata/lookup.dbf",
+            "commondata/userdata/towns.shp",
+            "p30/chile.gdb",
+            "p30/rasters/dem.tif"
+        ]
+    );
+    assert_eq!(found.version.as_deref(), Some("p30"));
+    assert_eq!(found.other_versions, ["p20"]);
+    // In the folders looked through: the project and map, a toolbox, a style; not p20's project.
+    // `other/stray.shp` lies outside them and is counted; p20's data isn't (an older version). The
+    // notes, a text file, are counted too: they may be a table.
+    assert_eq!(
+        found.left_out,
+        [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1), (LeftOut::Text, 1)]
+    );
+}
+
+#[test]
+fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_through_whole() {
+    let dir = folder_of(&["v10/a.shp", "v107/b.shp", "V9/c.shp"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.version.as_deref(), Some("v107"));
+    assert_eq!(found.other_versions, ["v10", "V9"]);
+    assert_eq!(found.items, [PathBuf::from("v107/b.shp")]);
+
+    // RustGIS's own marker, and other hidden files and folders, aren't the package's data.
+    let dir = folder_of(&["esriinfo/item.pkinfo", "data/roads.geojson", "parcels.gpkg", "readme.txt", MARKER, ".hidden/x.geojson"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.version, None);
+    assert_eq!(found.items, [PathBuf::from("data/roads.geojson"), PathBuf::from("parcels.gpkg")]);
+    // The text file is counted (it may be a table), and the hidden folder holding a dataset; the
+    // marker isn't.
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Text, 1)]);
+}
+
+#[test]
+fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
+    let deep = format!("p30/{}x.geojson", "d/".repeat(MAX_CONTENT_DEPTH + 1));
+    let deep_outside = format!("extras/{}y.geojson", "d/".repeat(MAX_CONTENT_DEPTH + 1));
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p20/old.geojson",
+        "extras/b.geojson",
+        "extras/more/c.shp",
+        "empty/readme.txt",
+        "parcels.gpkg",
+        "extras/old.aprx",
+        "house.stylx",
+        "p30/legacy.mdb",
+        "p30/a.prj",
+        "p30/.hidden.geojson",
+        "p30/.DS_Store",
+        "p20/a.geojson",
+        &deep,
+        &deep_outside,
+    ]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    // Two datasets in `extras`, one beside the folders and one only in the older version (not its
+    // copy of `a.geojson`; an empty folder isn't counted), a folder past the depth in p30 and in
+    // `extras`, a project in `extras` and a style beside the folders, a file no reader opens and a
+    // hidden dataset (not `.DS_Store`), and a text file in `empty` (not the `.prj`, a companion).
+    assert_eq!(
+        found.left_out,
+        [
+            (LeftOut::Document, 1),
+            (LeftOut::Style, 1),
+            (LeftOut::Outside, 4),
+            (LeftOut::TooDeep, 2),
+            (LeftOut::Unrecognised, 2),
+            (LeftOut::Text, 1)
+        ]
+    );
+    // Without them, nothing: an older version's copy of the newest's data isn't counted.
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
+}
+
+#[test]
+fn a_text_file_or_an_xml_that_isn_t_metadata_is_counted_not_guessed() {
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p30/roads.shp",
+        "p30/roads.dbf",
+        "p30/roads.shp.xml",
+        "p30/dem.tif",
+        "p30/dem.tif.aux.xml",
+        "p30/.cache/x.geojson",
+        "p30/.empty/",
+    ]);
+    let write = |name: &str, text: &str| fs::write(dir.path().join("p30").join(name), text).unwrap();
+    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n");
+    write("readme.txt", "Surveyed in 2019, by Ana, Luis and Pedro.\nChecked, approved, filed.\n");
+    write("gauges.dat", "id|level\n1|2.5\n");
+    write("city.xml", "<CityModel/>");
+    write("a.geojson.xml", "<metadata/>");
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    // Neither text file, nor the `.xml` (no CityGML namespace), nor what the hidden folder holds is added; the
+    // datasets' metadata is passed over.
+    assert_eq!(names, ["p30/a.geojson", "p30/dem.tif", "p30/roads.shp"]);
+    // The hidden folder holding a dataset is counted, the empty one isn't.
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 2), (LeftOut::Text, 3)]);
+}
+
+/// A CityGML 2.0 city model's root, empty.
+const CITY_MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0" xmlns:gml="http://www.opengis.net/gml"/>"#;
+
+#[test]
+fn a_citygml_xml_is_a_dataset_and_other_xml_stays_counted() {
+    let dir = folder_of(&["p30/a.geojson", "p30/roads.shp", "p30/roads.dbf", "p30/dem.tif"]);
+    let write = |name: &str, text: &[u8]| fs::write(dir.path().join("p30").join(name), text).unwrap();
+    write("city.xml", CITY_MODEL.as_bytes());
+    write("CITY2.XML", CITY_MODEL.as_bytes());
+    write("bom.xml", &[b"\xEF\xBB\xBF".as_slice(), CITY_MODEL.as_bytes()].concat());
+    // Metadata beside its dataset, even when it would read as a model, is passed over.
+    write("roads.shp.xml", b"<metadata/>");
+    write("dem.tif.aux.xml", b"<PAMDataset/>");
+    write("a.geojson.xml", CITY_MODEL.as_bytes());
+    // Other XML, an empty file and GML that only mentions CityGML's namespace are counted.
+    write("notes.xml", b"<notes/>");
+    write("empty.xml", b"");
+    write("wfs.xml", br#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:c="http://www.opengis.net/citygml/2.0"/>"#);
+    write("wrapped.xml", format!("<wrap>{CITY_MODEL}</wrap>").as_bytes());
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(names, ["p30/CITY2.XML", "p30/a.geojson", "p30/bom.xml", "p30/city.xml", "p30/dem.tif", "p30/roads.shp"]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 4)]);
+
+    // Only models and metadata: nothing is said to be left out.
+    let clean = folder_of(&["p30/a.geojson", "p30/a.geojson.xml"]);
+    fs::write(clean.path().join("p30/city.xml"), CITY_MODEL).unwrap();
+    let found = contents(clean.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson"), PathBuf::from("p30/city.xml")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+fn a_citygml_xml_is_looked_at_only_at_its_start() {
+    let dir = folder_of(&["p30/a.geojson"]);
+    // The root comes after the bytes looked at: counted, whatever follows.
+    let late = format!("<!--{}-->{CITY_MODEL}", " ".repeat(crate::citygml::HEAD_BYTES));
+    fs::write(dir.path().join("p30/late.xml"), late).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 1)]);
+}
+
+#[test]
+fn a_citygml_xml_only_an_older_version_folder_holds_is_counted_as_outside() {
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
+    fs::write(dir.path().join("p20/old.xml"), CITY_MODEL).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
+}
+
+#[test]
+fn cancel_stops_the_look_through_a_package() {
+    let dir = folder_of(&["p30/a.geojson", "p30/b.geojson"]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _stop = crate::progress::also_stop_when(stop);
+    assert!(matches!(contents(dir.path()), Err(DataError::Cancelled)));
+}
+
+#[test]
+fn every_folder_that_couldn_t_be_removed_is_counted() {
+    // A tracker of its own: the program's may be given folders by other tests meanwhile.
+    let tracker = Unremoved::new();
+    for i in 0..40 {
+        tracker.record(PathBuf::from(format!("/p/.x.unpacking-1-{i}")));
+    }
+    let (named, total) = tracker.take();
+    assert_eq!((named.len(), total), (MAX_UNREMOVED_NAMED, 40));
+    assert_eq!(tracker.take(), (Vec::new(), 0));
+}
+
+#[test]
+fn a_file_no_reader_opens_is_unrecognised() {
+    let gone = Path::new("/nowhere/a.e00");
+    let beside = crate::raster::world::LowercaseNames::new([]);
+    assert!(matches!(judge("a", "e00", &beside, gone), Judged::Unrecognised));
+    assert!(matches!(judge("a", "txt", &beside, gone), Judged::Text));
+}
+
+#[test]
+fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_isn_t() {
+    let dir = folder_of(&["p30/elevation.img", "p30/elevation.rrd", "p30/scan.jp2", "p30/photo.png", "p30/photo.txt"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/elevation.img"), PathBuf::from("p30/scan.jp2")]);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_picture_with_an_uppercase_non_ascii_name_finds_its_world_file() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    image::RgbImage::new(4, 4).save(pictures.join("École.png")).unwrap();
+    fs::write(pictures.join("École.pgw"), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+    fs::write(pictures.join("École.prj"), WGS84).unwrap();
+
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.png")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_shapefile_with_an_uppercase_non_ascii_name_keeps_its_companions() {
+    let dir = folder_of(&["p30/École.shp", "p30/École.dbf", "p30/École.shx"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.shp")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn metadata_with_an_uppercase_non_ascii_name_stays_with_its_dataset() {
+    let dir = folder_of(&["p30/École.csv", "p30/École.csv.xml"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.csv")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_folder_of_pictures_with_mixed_case_world_files_is_listed_once() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    // Put the fixture on the repository's file system; this test only runs on platforms whose
+    // usual file systems distinguish `.Pgw` from `.pgw`, so the fallback index is exercised.
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    for name in ["a", "b", "c"] {
+        image::RgbImage::new(4, 4).save(pictures.join(format!("{name}.png"))).unwrap();
+        fs::write(pictures.join(format!("{name}.Pgw")), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+        fs::write(pictures.join(format!("{name}.prj")), WGS84).unwrap();
+    }
+    crate::raster::world::take_mixed_case_listings();
+    let mut found = contents(dir.path()).unwrap().items;
+    found.sort();
+    assert_eq!(found, [PathBuf::from("p30/a.png"), PathBuf::from("p30/b.png"), PathBuf::from("p30/c.png")]);
+    assert_eq!(crate::raster::world::take_mixed_case_listings(), 0, "the pictures' folder was listed again");
+}
+
+#[test]
+fn a_folder_that_can_t_be_read_is_counted() {
+    let dir = folder_of(&["p30/a.geojson"]);
+    let mut left = Counts::new();
+    // Not a folder, and a folder that isn't there: neither can be listed.
+    assert!(listing(&dir.path().join("p30/a.geojson"), &mut left).unwrap().is_empty());
+    assert!(listing(&dir.path().join("gone"), &mut left).unwrap().is_empty());
+    assert_eq!(left.into_iter().collect::<Vec<_>>(), [(LeftOut::Unreadable, 2)]);
+    // One that can be read counts nothing.
+    let mut left = Counts::new();
+    assert_eq!(listing(&dir.path().join("p30"), &mut left).unwrap().len(), 1);
+    assert!(left.is_empty());
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
+}
+
+#[test]
+fn what_only_an_older_version_holds_is_counted_by_kind_and_a_copy_once() {
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p30/notes.txt",
+        "p30/sub/b.geojson",
+        "p20/a.geojson",
+        "p20/notes.txt",
+        "p20/stations.txt",
+        "p20/legacy.mdb",
+        "p20/old.aprx",
+        "p20/sub/b.geojson",
+        "p20/sub/c.geojson",
+    ]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nowhere", dir.path().join("p20/elsewhere")).unwrap();
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(names, ["p30/a.geojson", "p30/sub/b.geojson"]);
+    // The newest's notes once; p20's own text file and `sub/c.geojson`, its file no reader opens
+    // (and its link), counted; not its project, nor its copies of `a`, `notes` and `sub/b`.
+    let links = usize::from(cfg!(unix));
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Unrecognised, 1 + links), (LeftOut::Text, 2)]);
+}
+
+#[test]
+fn an_older_version_s_file_is_judged_among_all_its_folder_holds() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    // Each file only p20 holds belongs to one p30 has a copy of: a Shapefile's table, a GeoJSON's
+    // metadata. Neither is a dataset, nor a file no reader opens.
+    let dir =
+        folder_of(&["p30/roads.shp", "p30/towns.geojson", "p20/roads.shp", "p20/roads.dbf", "p20/towns.geojson", "p20/towns.geojson.xml"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/roads.shp"), PathBuf::from("p30/towns.geojson")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+
+    // A picture only p20 holds is a dataset by the world file and system beside it there, though
+    // p30 has copies of both.
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
+    for version in ["p20", "p30"] {
+        fs::write(dir.path().join(version).join("scan.pgw"), "1\n0\n0\n-1\n0\n0\n").unwrap();
+        fs::write(dir.path().join(version).join("scan.prj"), WGS84).unwrap();
+    }
+    image::RgbImage::new(4, 4).save(dir.path().join("p20/scan.png")).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
+}
+
+/// A folder nobody may list while this lives; dropped, it can be listed (and removed) again.
+struct Unlistable(PathBuf);
+
+impl Unlistable {
+    /// `None` where the permission doesn't hold, as for root.
+    fn new(folder: PathBuf) -> Option<Unlistable> {
+        let made = Unlistable(folder);
+        made.allow(false);
+        fs::read_dir(&made.0).is_err().then_some(made)
+    }
+
+    #[cfg(unix)]
+    fn allow(&self, listed: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(if listed { 0o755 } else { 0 })).unwrap();
+    }
+
+    /// For Everyone, by its SID, as its name is translated.
+    #[cfg(windows)]
+    fn allow(&self, listed: bool) {
+        let rule: &[&str] = if listed { &["/remove:d", "*S-1-1-0"] } else { &["/deny", "*S-1-1-0:(RD)"] };
+        assert!(std::process::Command::new("icacls").arg(&self.0).args(rule).output().unwrap().status.success());
+    }
+}
+
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        self.allow(true);
+    }
+}
+
+#[test]
+fn a_folder_that_can_t_be_listed_is_counted_wherever_it_is() {
+    for folder in ["p30/.hidden", "p30/shut", "p20/.hidden", "p20/shut", ".hidden", "extras/.hidden"] {
+        let dir = folder_of(&["p30/a.geojson", "p20/a.geojson", &format!("{folder}/b.geojson")]);
+        let Some(_shut) = Unlistable::new(dir.path().join(folder)) else { return };
+        let found = contents(dir.path()).unwrap();
+        assert_eq!(found.items, [PathBuf::from("p30/a.geojson")], "{folder}");
+        assert_eq!(found.left_out, [(LeftOut::Unreadable, 1)], "{folder}");
+    }
+    // A hidden folder that can be listed and holds nothing isn't counted.
+    let dir = folder_of(&["p30/a.geojson", "p30/.hidden/", "p20/.hidden/", ".hidden/"]);
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
+}
+
+#[test]
+fn a_style_beside_a_dataset_is_counted_once_and_one_beside_nothing_isn_t() {
+    let dir = folder_of(&[
+        "p30/roads.shp",
+        "p30/roads.dbf",
+        "p30/Roads.QML",
+        "p30/dem.tif",
+        "p30/dem.sld",
+        "p30/chile.gdb/a00000001.gdbtable",
+        "p30/chile.qml",
+        "p30/stray.qml",
+        "p30/stations.txt",
+        "p30/stations.qml",
+        "p20/roads.shp",
+        "p20/roads.qml",
+        "p20/old.geojson",
+        "p20/old.qml",
+    ]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, ["p30/chile.gdb", "p30/dem.tif", "p30/roads.shp"].map(PathBuf::from));
+    // The older folder's own dataset is counted; its styles are left out with it, which is said.
+    assert_eq!(found.left_out, [(LeftOut::Style, 4), (LeftOut::Outside, 1), (LeftOut::Text, 1)]);
 }

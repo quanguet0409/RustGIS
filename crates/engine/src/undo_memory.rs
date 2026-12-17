@@ -82,6 +82,7 @@ fn labeling_buffers(labels: &rustgis_map::Labeling) -> usize {
             class.by.size.as_ref(),
             class.by.color.as_ref(),
             class.by.angle.as_ref(),
+            class.priority.as_ref(),
             class.square_to.as_ref().map(|square| &square.layer),
             class.guide.as_ref().map(|guide| &guide.layer),
             class.guide.as_ref().and_then(|guide| guide.field.as_ref()),
@@ -90,6 +91,9 @@ fn labeling_buffers(labels: &rustgis_map::Labeling) -> usize {
         .flatten()
         {
             add(block(text.capacity()));
+        }
+        for name in class.callout_from.iter().flatten() {
+            add(block(name.capacity()));
         }
         add(tree_bytes(&class.abbreviations));
         for (word, abbreviation) in &class.abbreviations {
@@ -651,6 +655,19 @@ impl Budget {
         }
     }
 
+    /// Whether an edit copying `copy` bytes of rows fits beside what is held now and `beside` bytes
+    /// more (reads kept for tools, which aren't part of what is held), with no history set aside:
+    /// [`Budget::make_room`]'s first check. Always where the memory isn't known.
+    pub(crate) fn fits_as_is(&mut self, live: &Project, undo: &[Step], redo: &[Step], copy: u64, beside: u64, state: u64) -> bool {
+        let Some(memory) = self.memory else { return true };
+        let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return true };
+        let running = self.in_flight.load(Ordering::Relaxed);
+        let free = (self.free)();
+        let live_buffers = self.live_buffer_bytes(live, state);
+        let held = self.held_with_live_buffers(live, undo, redo, live_buffers);
+        copy_fits(usable, running, rustgis_data::memory::margin(memory), free, held.saturating_add(beside), copy)
+    }
+
     /// Makes room for an edit that copies `copy` bytes of rows (#2431 fix 3): when what the session
     /// holds, the copies of edits still running in the background and this copy pass the memory
     /// it plans to use ([`rustgis_data::memory::usable`]), or the copy passes what the computer has
@@ -687,7 +704,7 @@ impl Budget {
         // What is set aside is added to what is free before the margin is taken off, so it
         // doesn't make up for less free than the margin.
         let fits = |held: u64, bytes: u64| {
-            planned(held, bytes) && free.is_none_or(|free| bytes <= free.saturating_add(before.saturating_sub(held)).saturating_sub(margin))
+            copy_fits(usable, running, margin, free.map(|free| free.saturating_add(before.saturating_sub(held))), held, bytes)
         };
         if fits(before, copy) {
             return Ok((None, copy));
@@ -774,6 +791,12 @@ impl Budget {
             sum.saturating_add(self.piece_bytes(key))
         })
     }
+}
+
+/// Whether a copy of `bytes` fits beside `held` and the copies `running`, within the `usable` memory
+/// RustGIS plans to use and what is `free` (`None`: not known) less the `margin`.
+fn copy_fits(usable: u64, running: u64, margin: u64, free: Option<u64>, held: u64, bytes: u64) -> bool {
+    held.saturating_add(running).saturating_add(bytes) <= usable && free.is_none_or(|free| bytes <= free.saturating_sub(margin))
 }
 
 /// Undo and Redo steps set aside to make room for an edit ([`Budget::make_room`]), oldest first.
@@ -1090,26 +1113,25 @@ mod tests {
                     (4, 0)
                 }
                 "reports" => {
-                    project.reports.push(Report {
-                        name: text(),
-                        title: text(),
-                        layer: text(),
-                        where_clause: text(),
-                        fields: vec![text()],
-                        groups: vec![text()],
-                        sort: Some(text()),
-                        stats: vec![Stat { field: text(), kind: Default::default() }],
-                        picture_field: Some(text()),
-                        attachments_field: Some(text()),
-                        chart: Some(ReportChart { category: text(), value: Some(text()) }),
-                        sections: vec![
-                            Section::Page { title: text(), text: text(), end: false },
-                            Section::Layout { layout: text(), end: false },
-                            Section::Related { report: text() },
-                            Section::Subreport { relationship: text(), fields: vec![text()] },
-                        ],
-                        ..Default::default()
-                    });
+                    let mut report = Report::default();
+                    report.name = text();
+                    report.title = text();
+                    report.layer = text();
+                    report.where_clause = text();
+                    report.fields = vec![text()];
+                    report.groups = vec![text()];
+                    report.sort = Some(text());
+                    report.stats = vec![Stat { field: text(), kind: Default::default() }];
+                    report.picture_field = Some(text());
+                    report.attachments_field = Some(text());
+                    report.chart = Some(ReportChart { category: text(), value: Some(text()) });
+                    report.sections = vec![
+                        Section::Page { title: text(), text: text(), end: false },
+                        Section::Layout { layout: text(), end: false },
+                        Section::Related { report: text() },
+                        Section::Subreport { relationship: text(), fields: vec![text()] },
+                    ];
+                    project.reports.push(report);
                     (18, 0)
                 }
                 "shared" => {
@@ -1171,8 +1193,10 @@ mod tests {
                     class.wrap_char = Some(text());
                     class.by =
                         rustgis_map::label_by::LabelBy { text: Some(text()), size: Some(text()), color: Some(text()), angle: Some(text()) };
+                    class.priority = Some(text());
                     class.square_to = Some(rustgis_map::symbology::SquareTo { layer: text(), within: 1.0, side: Default::default() });
                     class.guide = Some(rustgis_map::symbology::LabelGuide { layer: text(), field: Some(text()) });
+                    class.callout_from = Some([text(), text()]);
                     class.abbreviations.insert(text(), text());
                     labels.classes.push(labels.default.clone());
                     let symbol = Symbol::default_for(GeometryType::Point, 0);
@@ -1217,7 +1241,7 @@ mod tests {
                         stroke_repairs: Default::default(),
                         levels_unread: 0,
                     });
-                    (if family == "graduated" { 32 } else { 38 }, 256 * size_of::<(f64, Rgba)>())
+                    (if family == "graduated" { 36 } else { 42 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };
             let added = super::owned_buffer_bytes(&project) - before;

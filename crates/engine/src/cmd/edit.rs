@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         C::new("edit.applyShapeConversion", "Apply Shape Conversion", "Edit › Features", crate::shape_conversion::apply).inputs(crate::shape_conversion::apply_inputs)
             .roles(&[crate::ParamRole {key:"preview",role:crate::Role::Opaque}]).effects(crate::policy::Effects::NONE).atomic()
             .when(crate::shape_conversion::need_editing).params(r#"{"preview":result of edit.previewShapeConversion,"confirm":true}"#),
-        C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.calculateGeometry", "Calculate Geometry", "Attribute Table", crate::geometry_calc::run).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(super::design::need_editable)
             .params(r#"{"layer"?, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "create": bool, "overwrite": bool, "property": string, "unit": string, "epsg"?: number (x/y with unit projected: the system they are given in; area, perimeter, length: measured planar in this projected system, a geographic one refused; left out: on the WGS 84 ellipsoid), "scope": "all"|"selected"}"#),
         C::new("edit.addPoint", "Create Point by Coordinates", "Edit › Features", add_point).inputs(point_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -34,48 +34,63 @@ pub fn commands() -> Vec<C> {
         C::new("edit.delete", "Delete", "Edit › Features", delete).roles(&[]).effects(crate::policy::Effects::NONE).key("Delete").when(super::design::need_editable_selection_or_graphics)
             .table_edit("Delete Rows", delete)
             .params(r#"{"table"?: name|id (a standalone table: deletes its "rows"; left out, every layer's selected features are deleted), "rows"?: [number|[first, last]] (with "table": the rows to delete, numbered from 0 as the read_features tool's _row; [first, last] is a run of rows, both deleted)}"#),
-        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+        C::new("edit.setValue", "Edit Attribute", "Attribute Table", set_value).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .table_edit("Edit Attribute", set_value)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "row": number, "field": string (the exact name first; a name matching several fields only ignoring case is refused), "value": any, "classStyle"?: bool (a layer text field: ensure the applied class has a Unique Values colour rule, in the same undoable transaction)}"#),
-        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
+        C::new("edit.addField", "Add Field", "Data › Data Design › Fields", add_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .table_edit("Add Field", add_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "name": string, "type": "long"|"double"|"text"|"boolean"|"date"|"datetime"}"#),
-        C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteField", "Delete Field", "Data › Data Design › Fields", delete_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Delete Field", delete_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused)}"#),
-        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.fieldAlias", "Rename Column", "Attribute Table", field_alias).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "alias"?: string|null (the column's display name, at most 255 characters; the field keeps its name; empty, null or left out shows the name again)}"#),
-        C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.convertField", "Convert Field to Dates", "Attribute Table", convert_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Convert Field", convert_field)
             .when(need_layer_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "type": "date"|"datetime", "format"?: "iso" (default)|strftime numeric pattern|"excel1900"|"excel1904", "pivotYear"?: first year of the 100-year window for %y}"#),
-        C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.calculateField", "Calculate Field", "Attribute Table", calculate_field).inputs(target_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .table_edit("Calculate Field", calculate_field)
             .when(super::design::need_editable_or_table)
             .params(r#"{"layer"?, "table"?: name|id (a standalone table, instead of a layer: every row), "field": string (the exact name first; a name matching several fields only ignoring case is refused), "expression": expression (fields, 'text', numbers, + - * / % ^ ||, functions: see the Expressions page)}"#),
         C::new("edit.addBox", "Add Rotated Box", "Edit › Features", crate::box_edit::add).inputs(crate::box_edit::new_box_inputs).roles(box_roles).effects(crate::policy::Effects::NONE)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "box": {"center":[x,y],"width":number,"height":number,"angle":clockwise degrees,"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
-        C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+        C::new("edit.updateBox", "Update Rotated Box", "Edit › Features", crate::box_edit::update).inputs(super::Inputs::single_layer).roles(&[crate::ParamRole { key: "box", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"box":as edit.addBox}"#),
-        C::new("edit.deleteBox", "Delete Box", "Edit › Features", crate::box_edit::delete_box).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteBox", "Delete Box", "Edit › Features", crate::box_edit::delete_box).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number}"#),
-        C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
+        C::new("edit.boxInfo", "Box Construction", "Edit › Features", crate::box_edit::info).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
         C::new("edit.addCircle", "Add Circle", "Edit › Features", crate::circle_edit::add).inputs(crate::circle_edit::new_circle_inputs).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }, crate::ParamRole { key: "attributes", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?: name|id, "circle": {"center":[x,y],"radius":number,"tolerance"?:number (default 0.25 grid units),"frame"?:{"epsg":number,"width":pixels,"height":pixels,"affine":[x0,xc,xr,y0,yc,yr]}},"attributes"?:{field:value},"template"?:string}"#),
-        C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
+        C::new("edit.updateCircle", "Update Circle", "Edit › Features", crate::circle_edit::update).inputs(super::Inputs::single_layer).roles(&[crate::ParamRole { key: "circle", role: crate::Role::Opaque }]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number,"circle":as edit.addCircle}"#),
-        C::new("edit.deleteCircle", "Delete Circle", "Edit › Features", crate::circle_edit::delete_circle).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("edit.deleteCircle", "Delete Circle", "Edit › Features", crate::circle_edit::delete_circle).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(crate::cmd::design::need_editable).params(r#"{"layer"?:name|id,"row":number,"featureId"?:number}"#),
-        C::new("edit.circleInfo", "Circle Construction", "Edit › Features", crate::circle_edit::info).roles(&[]).effects(crate::policy::Effects::NONE).view()
+        C::new("edit.circleInfo", "Circle Construction", "Edit › Features", crate::circle_edit::info).inputs(super::Inputs::single_layer).roles(&[]).effects(crate::policy::Effects::NONE).view()
             .params(r#"{"layer"?:name|id,"row":number}"#),
     ]
+}
+
+/// Matches the scalar layer branch of target; standalone tables have no layer default.
+fn target_inputs(s: &super::InputContext<'_>, p: &Json) -> Result<super::Inputs, String> {
+    if p.get("table").is_none_or(Json::is_null) {
+        super::Inputs::single_layer(s, p)
+    } else {
+        if p.get("layer").is_some_and(|l| !l.is_null()) {
+            return Err("give a layer or a standalone table (\"table\"), not both".into());
+        }
+        let id = s.project.tables.get(s.table_index(p)?).map(|t| t.id).ok_or("no such table")?;
+        let mut inputs = super::Inputs::layers(std::iter::empty());
+        inputs.tables.push(id);
+        Ok(inputs)
+    }
 }
 
 /// Whether this layer can receive a coordinate point without loading a streamed source.
@@ -264,7 +279,8 @@ fn data_mut(s: &mut Session, t: Target) -> Result<&mut Dataset, String> {
 
 /// Field `name`'s index in the data of `t` ([`field_in`]).
 fn field_of(s: &Session, t: Target, name: &str) -> Result<usize, String> {
-    field_in(&data(s, t)?.fields, name)?.ok_or_else(|| format!("no field named '{name}'"))
+    field_in(&data(s, t)?.fields, name)?
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 /// The field a command that changes a field's values, or the field itself, names
@@ -291,7 +307,11 @@ pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result
 /// A table's rows change only while editing is on, as a layer's features do
 /// ([`super::design::apply`]); its fields, as a layer's, change either way.
 fn editing_on(s: &Session) -> Result<(), String> {
-    if s.map().editing.settings.enabled { Ok(()) } else { Err("editing is turned off (Edit › Edit)".into()) }
+    if s.map().editing.settings.enabled {
+        Ok(())
+    } else {
+        Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED))
+    }
 }
 
 /// `edit.addFeature`: a feature of the given geometry and attributes (else its template's
@@ -306,7 +326,9 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
         Target::Layer(id) => id,
     };
     let g = geometry_param(p)?;
-    add_geometry(s, id, p, g)
+    let done = add_geometry(s, id, p, g)?;
+    say_dropped_heights(s, p.get("geometry"));
+    Ok(done)
 }
 
 /// [`add_feature`] with `g` in layer `id`'s own coordinates, written as it is: for a shape made
@@ -537,6 +559,20 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
         }
     }
     Err("geometry must be a GeoJSON geometry".into())
+}
+
+/// What an edit says of the Z or M values (heights or measures) in `given`, a GeoJSON geometry it
+/// took: a layer keeps x and y only, so they were dropped (#726). Said once the edit is made.
+pub(crate) const DROPPED_HEIGHTS: &str =
+    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
+
+/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any:
+/// a notice the edit's rollback takes back with it (a script failing on a later line).
+pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
+    let n = given.map_or(0, rustgis_data::io::geojson_zm_positions);
+    if n > 0 {
+        s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_HEIGHTS, [("n", n.to_string().into())]));
+    }
 }
 
 /// Rejects empty or degenerate geometry, which would break extents, labels and rendering.
@@ -1038,7 +1074,7 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
     // reaches `delete` without them.
     let editing = s.map().editing.settings.enabled;
     if !editing && s.map().layers.iter().any(|l| !l.selection.is_empty() && !super::design::deletes_without_editing(l)) {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
@@ -1487,6 +1523,13 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
         if c.where_.as_deref().is_some_and(|w| !reads(w)) {
             return Err(format!("label class '{}' wouldn't read '{name}' as dates: change its clause first", c.name));
         }
+        // (Nor is a date a number to rank by: a priority can't give the field's own value.)
+        let gives = |t: &str| {
+            rustgis_data::query::parse_fields(t, &l.dataset).is_ok_and(|e| rustgis_data::query::given_field(&e, &|i| i == fi).is_some())
+        };
+        if c.priority.as_deref().is_some_and(|t| !reads(t) || gives(t)) {
+            return Err(format!("label class '{}' wouldn't rank its labels by '{name}' as dates: change its priority field first", c.name));
+        }
     }
     // An attribute rule that stops reading would stop checking or calculating, without a word.
     let rule_reads = |r: &rustgis_map::design::AttributeRule, ds: &rustgis_data::Dataset| match r.kind {
@@ -1648,9 +1691,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let by = &l.symbol_by;
     let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
     // And the labels' expressions by feature that read it, class by class, Default first (#2147).
-    let label_read: Vec<[bool; 4]> = std::iter::once(&l.labels.default)
+    let label_read: Vec<[bool; 5]> = std::iter::once(&l.labels.default)
         .chain(&l.labels.classes)
-        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].map(|t| t.as_deref().is_some_and(needs)))
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle, &c.priority].map(|t| t.as_deref().is_some_and(needs)))
         .collect();
     // And the label classes' clauses that read it: one that still parses without it would go on to
     // read a field named the same but for case (#1955).
@@ -1680,7 +1723,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Nor the labels' expressions by feature (#2147): one that read the field is removed, and the
     // label draws as without it. Judged by the field it read, as the symbol's are. Said once for
     // the layer, naming each class's parts.
-    let mut label_gone = Vec::new();
+    // (The priority apart: its loss has a code.)
+    let (mut label_gone, mut priority_gone) = (Vec::new(), Vec::new());
     let classes = std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut());
     for (c, read) in classes.zip(&label_read) {
         let by = &mut c.by;
@@ -1691,6 +1735,11 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
                 *text = None;
                 gone.push(part);
             }
+        }
+        if read.last() == Some(&true) {
+            // (The next priority set isn't reversed for this one.)
+            (c.priority, c.priority_reversed) = (None, false);
+            priority_gone.push((format!("{}'s priority", c.name), 1));
         }
         if !gone.is_empty() {
             label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
@@ -1718,7 +1767,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
         )
     });
-    let label_note = match label_gone.as_slice() {
+    let [label_note, priority_note] = [label_gone, priority_gone].map(|gone| match gone.as_slice() {
         [] => None,
         [(one, n)] => {
             let (what, it) = if *n == 1 { ("expression", "it is") } else { ("expressions", "they are") };
@@ -1728,13 +1777,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             let each: Vec<&str> = many.iter().map(|(class, _)| class.as_str()).collect();
             Some(format!("{}: its label expressions read the deleted field {removed}, so they are removed: {}", l.name, each.join("; ")))
         }
-    };
+    });
     // The layer's labels turn off if the Default class was on it, which starts again from the
     // layer's first name-like field (keeping its name, clause, visibility and the expressions left),
     // said; by a text expression that still reads, Default only loses the field. Another class on
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come
+    // back. Counted before Default starts again, which clears its own (added below).
+    let mut lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
@@ -1742,6 +1794,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             l.labels.default.field.clear();
         } else {
             let was_on = l.labels.enabled;
+            // Starting again clears Default's line setting with the rest of its symbol, though its
+            // fields may be there still, whether or not its callouts are on: it is saved data, said
+            // in the same notice as the classes whose line started at the field (#4558).
+            if l.labels.default.callout_from.is_some() {
+                lines_gone.push(l.labels.default.name.clone());
+            }
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1757,6 +1815,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: deleting the field {field} removes the callout line setting of its label class(es) {classes}",
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", super::items::class_names_said(&lines_gone).into()),
+                ("field", removed.clone().into()),
+            ],
+        )
+    });
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
             Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
@@ -1933,6 +2001,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = priority_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, note.into());
+    }
+    if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -2651,7 +2725,7 @@ impl Calculation {
             }
             return Ok(Calculation::Calc(c));
         }
-        match rustgis_data::query::parse(expr, ds) {
+        match rustgis_data::query::parse_with_diagnostics(expr, ds) {
             Ok(e) => Ok(Calculation::Expr(e)),
             Err(err) => match Calc::parse(expr, ds) {
                 Ok(c) if date_field(&c).is_some() => Err(err),
@@ -2806,6 +2880,109 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    /// A geometry given with heights or measures, to each command that takes one, says once that
+    /// they were dropped, as `dropped.zm`, counting the vertices that had them; one of x and y
+    /// only, or an edit refused, says nothing (#726).
+    #[test]
+    fn given_heights_are_said_dropped() {
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        let dropped = |s: &Session, mark| -> Vec<String> {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect()
+        };
+        // Each command given `z` as a height or measure on some of its vertices: the square on two
+        // (its first and last), the reshape on two, the cut on one (a measure after a `null`
+        // height). A `null` there isn't one.
+        let runs = |z: Json| {
+            let square = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, z]]]});
+            let bump = json!({"type": "LineString", "coordinates": [[0.5, 0.5], [0.5, -1.0, z], [0.7, -1.0, z], [0.7, 0.5]]});
+            let across = json!({"type": "LineString", "coordinates": [[0.4, -2.0], [0.4, 0.5, null, z], [0.4, 2.0]]});
+            [
+                ("edit.addFeature", json!({"layer": "parcels", "geometry": square}), 2),
+                ("edit.setGeometry", json!({"layer": "parcels", "row": 0, "geometry": square}), 2),
+                ("edit.reshape", json!({"line": bump}), 2),
+                ("edit.cutPolygon", json!({"line": across}), 1),
+            ]
+        };
+        for z in [Json::Null, json!(5.0)] {
+            for (cmd, p, n) in runs(z.clone()) {
+                s.map_mut().layers[0].selection = vec![0];
+                let mark = s.notice_mark();
+                s.run(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                let said = dropped(&s, mark);
+                if z.is_null() {
+                    assert!(said.is_empty(), "{cmd}: {said:?}");
+                } else {
+                    assert_eq!(said.len(), 1, "{cmd}: {said:?}");
+                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains("heights or measures"), "{cmd}: {said:?}");
+                }
+            }
+        }
+        let raised = runs(json!(5.0))[1].1["geometry"].clone();
+        // Refused, the edit drops nothing, so says nothing; nor does one a script's later failure
+        // rolls back.
+        let mark = s.notice_mark();
+        s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 99, "geometry": raised})).unwrap_err();
+        assert!(dropped(&s, mark).is_empty());
+        let rows = s.map().layers[0].dataset.features.len();
+        let script = format!(
+            "edit.addFeature {}\nedit.setGeometry {}",
+            json!({"layer": "parcels", "geometry": raised}),
+            json!({"layer": "parcels", "row": 99, "geometry": raised})
+        );
+        let mark = s.notice_mark();
+        s.run("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(s.map().layers[0].dataset.features.len(), rows, "the script's edit is rolled back");
+        assert!(dropped(&s, mark).is_empty(), "{:?}", dropped(&s, mark));
+    }
+
+    #[test]
+    fn named_field_and_table_lookup_errors_keep_their_codes() {
+        use rustgis_data::error::ErrorCode;
+        let mut s = Session::new(crate::Project::default());
+        let ds = Dataset::new("lookup", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+        let table = s.project.add_table(ds.clone());
+        let layer = s.map_mut().add_dataset(ds);
+        for target in [json!({"layer": layer}), json!({"table": table}), json!({"table": "lookup"})] {
+            let mut p = target.clone();
+            p["field"] = json!("gone");
+            let error = s.run("edit.fieldAlias", &p).unwrap_err();
+            assert_eq!(error, "[error.field-not-found] no field named 'gone'");
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            p["field"] = json!("n");
+            p["alias"] = json!("Number");
+            let result = s.run("edit.fieldAlias", &p).unwrap();
+            assert_eq!(result["alias"], "Number");
+            // An absent or malformed field parameter isn't a failed field lookup.
+            for field in [Json::Null, json!(true)] {
+                p["field"] = field;
+                let error = s.run("edit.fieldAlias", &p).unwrap_err();
+                assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            }
+        }
+        for (table, detail) in
+            [(json!("gone"), "no standalone table named 'gone'"), (json!(4294967295u64), "no standalone table with id 4294967295")]
+        {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_eq!(error, format!("[error.table-not-found] {detail}"));
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        for table in [json!(true), json!(-1), json!(1.5), json!({})] {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        // Ambiguous field names remain a distinct refusal, not a missing field.
+        s.map_mut()
+            .layer_mut(layer)
+            .unwrap()
+            .dataset
+            .fields
+            .extend([Field::new("Name", FieldType::Text), Field::new("NAME", FieldType::Text)]);
+        let error = s.run("edit.fieldAlias", &json!({"layer": layer, "field": "name"})).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+    }
 
     /// What a tally of one write says in a preview (`WriteLosses::previewed`) is what the preview
     /// says of the same result when it holds it (`held`, then `Loss::previewed`): the two readings

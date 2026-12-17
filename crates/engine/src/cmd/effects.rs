@@ -16,7 +16,7 @@ use crate::{CmdResult, CommandSpec as C, Session};
 fn need_raster(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.is_raster() => None,
-        Some(_) => Some("this works on raster layers"),
+        Some(_) => Some(super::RASTER_LAYER_REQUIRED),
         None => Some(super::NO_ACTIVE_LAYER),
     }
 }
@@ -31,14 +31,16 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
 
 /// The most rows [`weighs_nothing`] reads a field for: about 20 ms on the window's thread at
 /// most (measured: 17 ms for a million failed number parses), where it runs with
-/// `layer.aggregation`, a project's opening and a service refresh.
+/// `layer.aggregation`, `labels.placement`'s priority (#4826), a project's opening and a service
+/// refresh.
 pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
 
 /// The most rows an expression weight is worked out for by [`weighs_nothing`]: an expression
 /// costs more a row than reading a field.
 pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
 
-/// What [`weighs_nothing`] finds of a heat map's weight; a weight is named quoted, for a message.
+/// What [`weighs_nothing`] finds of a heat map's weight, or of a label class's priority; either is
+/// named quoted, for a message.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Weighing {
     /// A row gives a number, or the weight isn't judged (a numeric field, an empty or new layer,
@@ -247,7 +249,8 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatM
         Some(Value::String(t)) if t.trim().is_empty() => heat.weight = None,
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
-            let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            let e = rustgis_data::query::parse_fields_with_diagnostics(t, ds)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "weight doesn't read"))?;
             // A field it reads whose name another field shares ignoring case is refused, as other
             // settings kept by a field's name are (#1955).
             for (i, f) in ds.fields.iter().enumerate() {
@@ -597,7 +600,7 @@ fn display_filters(s: &mut Session, p: &Value) -> CmdResult {
     super::at_most("filters", "a layer", list, 50)?;
     for v in list {
         let w = v.get("where").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).ok_or("each filter has a where clause")?;
-        rustgis_data::query::parse(w, ds)?;
+        rustgis_data::query::parse_with_diagnostics(w, ds)?;
         let scale = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
         filters.push(DisplayFilter {
             name: super::within("name", "a display filter's name", v.get("name").and_then(Value::as_str).unwrap_or("Filter"), 100)?,

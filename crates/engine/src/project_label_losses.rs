@@ -227,6 +227,47 @@ impl<'de> Visitor<'de> for ExpressionValue {
     }
 }
 
+/// A label class as written: an object, read as [`Class`], or a positional list, of which only
+/// its name (first) is read and which is counted as `listed`, its settings not checked (said with
+/// a count). The reader takes a list in `LabelClass`'s own field order (name, visible, where,
+/// field, size, ...), which isn't [`Class`]'s: read by [`Class`]'s it would say settings that
+/// aren't there, and read by its own the audit would follow every change to it. RustGIS writes
+/// classes as objects.
+#[derive(Default)]
+struct ClassEntry {
+    class: Class,
+    listed: bool,
+}
+
+impl std::ops::Deref for ClassEntry {
+    type Target = Class;
+    fn deref(&self) -> &Class {
+        &self.class
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> Visitor<'de> for Entry {
+            type Value = ClassEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a label class")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Class::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(|class| ClassEntry { class, listed: false })
+            }
+            /// Its name, the first entry; the rest consumed without being kept.
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let name = seq.next_element::<serde_json::Value>()?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ClassEntry { class: Class { name, ..Class::default() }, listed: true })
+            }
+        }
+        d.deserialize_any(Entry)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Class {
     /// The class's name as written (a missing one is "Default", as the reader takes it).
@@ -239,6 +280,8 @@ struct Class {
     moved: MoveCount,
     #[serde(default)]
     callout: Option<serde_json::Value>,
+    #[serde(default)]
+    callout_from: Option<serde_json::Value>,
     #[serde(default)]
     square_to: Option<serde_json::Value>,
     #[serde(default)]
@@ -261,6 +304,12 @@ struct Class {
     stack: Option<serde_json::Value>,
     #[serde(default)]
     min_size: Option<serde_json::Value>,
+    #[serde(default)]
+    repel: Option<serde_json::Value>,
+    #[serde(default)]
+    priority: Option<serde_json::Value>,
+    #[serde(default)]
+    priority_reversed: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -275,6 +324,8 @@ struct Labels {
     moved: MoveCount,
     #[serde(default)]
     callout: Option<serde_json::Value>,
+    #[serde(default)]
+    callout_from: Option<serde_json::Value>,
     #[serde(default)]
     line_offset: Option<serde_json::Value>,
     #[serde(default)]
@@ -300,7 +351,13 @@ struct Labels {
     #[serde(default)]
     min_size: Option<serde_json::Value>,
     #[serde(default)]
-    classes: Vec<Class>,
+    repel: Option<serde_json::Value>,
+    #[serde(default)]
+    priority: Option<serde_json::Value>,
+    #[serde(default)]
+    priority_reversed: Option<serde_json::Value>,
+    #[serde(default)]
+    classes: Vec<ClassEntry>,
 }
 
 #[derive(Deserialize)]
@@ -346,6 +403,14 @@ fn adjusted_callout(value: Option<&serde_json::Value>) -> bool {
     })
 }
 
+/// A callout line's two fields (#4558) that don't read: not two names. Dropped, so its labels draw
+/// no line; null is none.
+fn dropped_callout_from(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|v| {
+        !v.is_null() && !v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n.as_str().is_some_and(|n| !n.trim().is_empty())))
+    })
+}
+
 /// A distance from the line (#1187) that isn't a number (read as on the line) or is out of its
 /// range (held to it); null is on the line.
 fn adjusted_line_offset(value: Option<&serde_json::Value>) -> bool {
@@ -383,6 +448,28 @@ fn adjusted_duplicates(value: Option<&serde_json::Value>) -> bool {
 /// a number); null is off.
 fn adjusted_min_size(value: Option<&serde_json::Value>) -> bool {
     value.is_some_and(|v| !v.is_null() && v.as_f64().is_none_or(|n| !rustgis_map::symbology::LABEL_SIZE.contains(&n)))
+}
+
+/// How many of a repel's (#4528) settings don't read: one for a repel that isn't settings (read as
+/// off), or each of its settings that doesn't read (left at its default, as
+/// [`rustgis_map::LabelRepel::read`] has it); null is off.
+fn unread_repel(value: Option<&serde_json::Value>) -> usize {
+    match value {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(serde_json::Value::Object(o)) => rustgis_map::LabelRepel::read(o).1,
+        Some(_) => 1,
+    }
+}
+
+/// How many of a class's priority settings (#4826) don't read: an expression that isn't text (read
+/// as none; one too long is counted with the expressions) and an order that isn't true or false.
+fn unread_priority(by: Option<&serde_json::Value>, reversed: Option<&serde_json::Value>) -> usize {
+    usize::from(by.is_some_and(|v| !v.is_null() && !v.is_string())) + usize::from(damaged_flag(reversed))
+}
+
+/// Whether a class's priority is longer than the reader takes.
+fn long_priority(by: Option<&serde_json::Value>) -> bool {
+    by.and_then(serde_json::Value::as_str).is_some_and(|t| !t.trim().is_empty() && rustgis_map::label_by::over_bound(t))
 }
 
 /// How much of its line a fitted label is spread over (#2265) that isn't a number (read as the
@@ -435,8 +522,9 @@ struct ClassLosses {
 }
 
 impl ClassLosses {
-    /// Replays the reader's class rules on one layer's raw labels and adds what they drop or cut.
-    fn add(&mut self, labels: &Labels) {
+    /// Replays the reader's class rules on one layer's raw labels and adds what they drop or cut,
+    /// returning which kept classes were written as lists (empty when none were).
+    fn add(&mut self, labels: &Labels) -> Vec<bool> {
         use rustgis_map::symbology::{DEFAULT_LABEL_CLASS, MAX_LABEL_CLASS_NAME, MAX_LABEL_CLASSES, label_class_name};
         let raw_name = |n: &Option<serde_json::Value>| match n {
             None => DEFAULT_LABEL_CLASS.to_string(),
@@ -453,9 +541,10 @@ impl ClassLosses {
         if default.is_empty() {
             default = DEFAULT_LABEL_CLASS.into();
         }
-        self.expressions = self.expressions.saturating_add(labels.by.long);
+        self.expressions = self.expressions.saturating_add(labels.by.long + usize::from(long_priority(labels.priority.as_ref())));
         self.listed = self.listed.saturating_add(labels.by.listed);
         let mut kept: Vec<String> = Vec::new();
+        let mut listed = Vec::new();
         for class in &labels.classes {
             if kept.len() >= MAX_LABEL_CLASSES {
                 self.excess = self.excess.saturating_add(1);
@@ -468,11 +557,18 @@ impl ClassLosses {
             if name.is_empty() || same(&default) || kept.iter().any(|o| same(o)) {
                 self.unnamed_or_repeated = self.unnamed_or_repeated.saturating_add(1);
             } else {
-                self.expressions = self.expressions.saturating_add(class.by.long);
+                self.expressions = self.expressions.saturating_add(class.by.long + usize::from(long_priority(class.priority.as_ref())));
                 self.listed = self.listed.saturating_add(class.by.listed);
                 kept.push(name);
+                if class.listed {
+                    listed.resize(kept.len(), false);
+                    if let Some(slot) = listed.last_mut() {
+                        *slot = true;
+                    }
+                }
             }
         }
+        listed
     }
 }
 
@@ -501,11 +597,42 @@ fn pairs_for_styles<'a>(raw: &'a [Layer], retained: &'a [rustgis_map::Layer]) ->
         .collect()
 }
 
+/// Match every raw layer in `raw` to its read layer in `retained` across three identity passes
+/// (id and name, id alone, name alone), so normalization reordering a group's layers keeps each
+/// raw layer with its own read labels and generated layers (such as converted COG rasters) stay
+/// unpaired without consuming another layer's raw entry.
+fn pair_all_layers<'a>(
+    raw: &'a [Layer],
+    retained: &'a [rustgis_map::Layer],
+) -> Vec<(&'a Layer, Option<&'a rustgis_map::symbology::Labeling>)> {
+    let mut matched: Vec<Option<usize>> = vec![None; raw.len()];
+    let mut used = vec![false; retained.len()];
+    let same_id = |r: &Layer, l: &rustgis_map::Layer| r.id.as_ref().and_then(serde_json::Value::as_u64) == Some(u64::from(l.id));
+    let mut assign = |pred: &dyn Fn(&Layer, &rustgis_map::Layer) -> bool| {
+        for (ri, r) in raw.iter().enumerate() {
+            if matched.get(ri).copied().flatten().is_some() {
+                continue;
+            }
+            if let Some(j) = (0..retained.len()).find(|&j| used.get(j) == Some(&false) && retained.get(j).is_some_and(|l| pred(r, l))) {
+                if let Some(m) = matched.get_mut(ri) {
+                    *m = Some(j);
+                }
+                if let Some(u) = used.get_mut(j) {
+                    *u = true;
+                }
+            }
+        }
+    };
+    assign(&|r, l| same_id(r, l) && r.name == l.name);
+    assign(&same_id);
+    assign(&|r, l| r.name == l.name);
+    raw.iter().enumerate().map(|(ri, r)| (r, matched.get(ri).copied().flatten().and_then(|j| retained.get(j)).map(|l| &l.labels))).collect()
+}
+
 /// Count what the raw layers hold against what the read labels kept; one notice per kind, each
 /// naming the item read (`name`) and what it was (`what`: "the project", "the map file", ...).
 fn count<'a>(
-    raw: impl Iterator<Item = &'a Layer>,
-    retained: impl Iterator<Item = &'a rustgis_map::symbology::Labeling>,
+    pairs: impl Iterator<Item = (&'a Layer, Option<&'a rustgis_map::symbology::Labeling>)>,
     name: &str,
     what: &'static str,
 ) -> Vec<(ReadPart, ReadNotice)> {
@@ -513,19 +640,27 @@ fn count<'a>(
     let mut classes = ClassLosses::default();
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
-    let (mut obstacles, mut stacks, mut least, mut overruns) = (0usize, 0usize, 0usize, 0usize);
+    let (mut obstacles, mut stacks, mut least, mut overruns, mut repels) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut callout_lines, mut priorities) = (0usize, 0usize);
+    // Kept classes written as lists, whose settings past the name aren't checked.
+    let mut listed = 0usize;
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
-    for layer in raw {
+    let mut retained_moves = 0usize;
+    for (layer, kept_labels) in pairs {
         diagrams = diagrams.plus(layer.diagram);
         let labels = &layer.labels;
-        classes.add(labels);
+        let listed_classes = classes.add(labels);
+        listed = listed.saturating_add(listed_classes.iter().filter(|l| **l).count());
         moves = moves.saturating_add(labels.moved.0);
         callouts = callouts.saturating_add(usize::from(adjusted_callout(labels.callout.as_ref())));
+        callout_lines = callout_lines.saturating_add(usize::from(dropped_callout_from(labels.callout_from.as_ref())));
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
         overruns = overruns.saturating_add(usize::from(adjusted_overrun(labels.overrun.as_ref())));
         flags = flags.saturating_add(usize::from(damaged_flag(labels.show_all.as_ref())));
         stacks = stacks.saturating_add(usize::from(damaged_flag(labels.stack.as_ref())));
         least = least.saturating_add(usize::from(adjusted_min_size(labels.min_size.as_ref())));
+        repels = repels.saturating_add(unread_repel(labels.repel.as_ref()));
+        priorities = priorities.saturating_add(unread_priority(labels.priority.as_ref(), labels.priority_reversed.as_ref()));
         weights = weights.saturating_add(usize::from(adjusted_weight(labels.weight.as_ref())));
         // An obstacle weight (#3526) is held to the same whole numbers.
         obstacles = obstacles.saturating_add(usize::from(adjusted_weight(labels.obstacle_weight.as_ref())));
@@ -537,11 +672,14 @@ fn count<'a>(
         for class in &labels.classes {
             moves = moves.saturating_add(class.moved.0);
             callouts = callouts.saturating_add(usize::from(adjusted_callout(class.callout.as_ref())));
+            callout_lines = callout_lines.saturating_add(usize::from(dropped_callout_from(class.callout_from.as_ref())));
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
             overruns = overruns.saturating_add(usize::from(adjusted_overrun(class.overrun.as_ref())));
             flags = flags.saturating_add(usize::from(damaged_flag(class.show_all.as_ref())));
             stacks = stacks.saturating_add(usize::from(damaged_flag(class.stack.as_ref())));
             least = least.saturating_add(usize::from(adjusted_min_size(class.min_size.as_ref())));
+            repels = repels.saturating_add(unread_repel(class.repel.as_ref()));
+            priorities = priorities.saturating_add(unread_priority(class.priority.as_ref(), class.priority_reversed.as_ref()));
             weights = weights.saturating_add(usize::from(adjusted_weight(class.weight.as_ref())));
             clearances = clearances.saturating_add(usize::from(adjusted_clearance(class.clearance.as_ref())));
             duplicates = duplicates.saturating_add(usize::from(adjusted_duplicates(class.remove_duplicates.as_ref())));
@@ -549,9 +687,18 @@ fn count<'a>(
             guides = guides.saturating_add(usize::from(dropped_guide(class.guide.as_ref())));
             stretches = stretches.saturating_add(usize::from(adjusted_stretch(class.stretch.as_ref())));
         }
+        // Leave out list-form classes' retained moves too, since their raw moves aren't read:
+        // otherwise their kept entries would offset a real drop in an audited class.
+        if let Some(kept_labels) = kept_labels {
+            retained_moves = retained_moves.saturating_add(kept_labels.default.moved.len());
+            for (i, c) in kept_labels.classes.iter().take(rustgis_map::symbology::MAX_LABEL_CLASSES).enumerate() {
+                if !listed_classes.get(i).copied().unwrap_or(false) {
+                    retained_moves = retained_moves.saturating_add(c.moved.len());
+                }
+            }
+        }
     }
-    let retained = retained.flat_map(|labels| labels.in_order()).map(|c| c.moved.len()).fold(0usize, usize::saturating_add);
-    let dropped = moves.saturating_sub(retained);
+    let dropped = moves.saturating_sub(retained_moves);
     let mut messages = Vec::new();
     if dropped > 0 {
         messages.push(format!("{name}: {dropped} invalid, duplicate or excess moved-label entry/setting(s) ignored while opening {what}"));
@@ -599,17 +746,46 @@ fn count<'a>(
     if guides > 0 {
         messages.push(format!("{name}: {guides} label guide setting(s) that didn't read dropped while opening {what}"));
     }
+    if listed > 0 {
+        messages.push(format!(
+            "{name}: {listed} label class(es) written as a list, their settings past the name not checked for what reading them changed while opening {what}"
+        ));
+    }
     if stretches > 0 {
         messages.push(format!("{name}: {stretches} label stretch setting(s) out of range or not a number adjusted while opening {what}"));
     }
     let mut coded = Vec::new();
+    if repels > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::ChangedRepaired,
+                format!(
+                    "{name}: {repels} label repel setting(s) that didn't read turned off or left at their defaults while opening {what}"
+                )
+                .into(),
+            ),
+        ));
+    }
+    if priorities > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::ChangedRepaired,
+                NoticeText::format(
+                    "{name}: {n} label priority setting(s) that didn't read turned off while opening {what}",
+                    [("name", name.clone().into()), ("n", priorities.to_string().into()), ("what", NoticeText::term(what))],
+                ),
+            ),
+        ));
+    }
     if classes.expressions > 0 {
         coded.push((
             ReadPart::Labels,
             ReadNotice::loss(
                 LossCode::DroppedOverLimit,
                 NoticeText::format(
-                    "{name}: {n} label expression(s) longer than {max} characters dropped while opening {what}",
+                    "{name}: {n} label expression(s) longer than {max} characters dropped while opening {what}; shorten each to {max} characters or fewer",
                     [
                         ("name", name.clone().into()),
                         ("n", classes.expressions.to_string().into()),
@@ -620,13 +796,25 @@ fn count<'a>(
             ),
         ));
     }
+    if callout_lines > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::DroppedCalloutLine,
+                NoticeText::format(
+                    "{name}: {n} callout line setting(s) that didn't read dropped while opening {what}",
+                    [("name", name.clone().into()), ("n", callout_lines.to_string().into()), ("what", NoticeText::term(what))],
+                ),
+            ),
+        ));
+    }
     if classes.listed > 0 {
         coded.push((
             ReadPart::Labels,
             ReadNotice::loss(
                 LossCode::DroppedOverLimit,
                 NoticeText::format(
-                    "{name}: {n} label expression(s) in a list of more than {max} entries dropped while opening {what}",
+                    "{name}: {n} label expression(s) in a list of more than {max} entries dropped while opening {what}; cut each list to {max} entries or fewer",
                     [
                         ("name", name.clone().into()),
                         ("n", classes.listed.to_string().into()),
@@ -764,6 +952,7 @@ pub(crate) fn effect_notices<'a>(
 ) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
     let (mut held, mut raster, mut clusters, mut displaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut glow_held, mut glow_raster) = (Vec::new(), Vec::new());
+    let (mut unread_lines, mut unread_priorities) = (Vec::new(), Vec::new());
     for l in layers {
         match l.shadow {
             Some(_) if l.is_raster() => raster.push(&l.name),
@@ -781,6 +970,17 @@ pub(crate) fn effect_notices<'a>(
         }
         if l.displacement().is_some_and(|d| d.check().is_err()) {
             displaced.push(&l.name);
+        }
+        // Callout lines that start at fields the layer doesn't give as numbers (a project written
+        // by hand, or fields a source lost): kept, and drawn without a line until they return. A
+        // layer whose fields come later from its source, and labels that are off draw nothing, so
+        // neither says anything (#4558).
+        if l.labels.enabled && !l.fields_come_later() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
+            unread_lines.push(&l.name);
+        }
+        // Nor a priority by a field the layer doesn't have (#4826), in the same way.
+        if l.labels.enabled && !l.fields_come_later() && l.labels.priorities_unread(&l.dataset) > 0 {
+            unread_priorities.push(&l.name);
         }
     }
     use crate::notice_text::NoticeText;
@@ -825,6 +1025,20 @@ pub(crate) fn effect_notices<'a>(
             "{n} layer(s) ({names}): the displacement's distance, ring width, gap or center size is out of range, so it is drawn with them held to their ranges (the next change to the displacement keeps that)",
             &displaced,
         ));
+    }
+    if !unread_lines.is_empty() {
+        let text = NoticeText::format(
+            "{n} layer(s) ({names}): callout lines of label classes start at fields the layer doesn't give as numbers, so their labels are drawn without a line until the fields return",
+            [("n", unread_lines.len().to_string().into()), ("names", names_text(&unread_lines))],
+        );
+        notices.push((rustgis_data::loss::LossCode::DroppedCalloutLine, text));
+    }
+    if !unread_priorities.is_empty() {
+        let text = NoticeText::format(
+            "{n} layer(s) ({names}): the priority of label classes doesn't read on the layer's fields, so their labels are placed as without one until the fields return",
+            [("n", unread_priorities.len().to_string().into()), ("names", names_text(&unread_priorities))],
+        );
+        notices.push((rustgis_data::loss::LossCode::DroppedLabelPriority, text));
     }
     notices
 }
@@ -925,9 +1139,7 @@ pub(super) fn notices_for_maps(
             .zip(project.maps.iter())
             .flat_map(|(raw_map, map)| pairs_for_styles(&raw_map.layers, &map.layers))
             .collect();
-        let raw = pairs.iter().map(|(raw, _)| *raw);
-        let retained = pairs.iter().map(|(_, l)| &l.labels);
-        let mut notices = count(raw, retained, &project.name, "the imported styles");
+        let mut notices = count(pairs.iter().map(|(raw, l)| (*raw, Some(&l.labels))), &project.name, "the imported styles");
         let labelled = project.maps.iter().flat_map(|m| {
             m.layers
                 .iter()
@@ -938,23 +1150,26 @@ pub(super) fn notices_for_maps(
         return Ok(notices);
     }
     if maps_only {
-        let raw = file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers);
-        let retained = project.maps.iter().flat_map(|m| &m.layers).map(|l| &l.labels);
-        let mut notices = count(raw, retained, &project.name, "the imported maps");
+        let pairs = file
+            .maps
+            .iter()
+            .take(project.maps.len())
+            .zip(project.maps.iter())
+            .flat_map(|(raw_map, map)| pair_all_layers(&raw_map.layers, &map.layers));
+        let mut notices = count(pairs, &project.name, "the imported maps");
         notices.extend(as_notices(refused_reference_scales(file.maps.iter().take(project.maps.len()).flat_map(|m| &m.layers))));
         notices.extend(as_notices(hidden(project.maps.iter().flat_map(|m| &m.layers))));
         notices.extend(as_notices(unfollowed_guides(project.maps.iter())));
         return Ok(notices);
     }
-    let raw = file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers).chain(file.styles.iter());
-    let retained = project
+    let pairs = file
         .maps
         .iter()
-        .chain(project.offline_areas.iter().map(|a| &a.data))
-        .flat_map(|m| &m.layers)
-        .map(|l| &l.labels)
-        .chain(project.styles.iter().map(|s| &s.labels));
-    let mut notices = count(raw, retained, &project.name, "the project");
+        .zip(project.maps.iter())
+        .chain(file.offline_areas.iter().map(|a| &a.data).zip(project.offline_areas.iter().map(|a| &a.data)))
+        .flat_map(|(raw_map, map)| pair_all_layers(&raw_map.layers, &map.layers))
+        .chain(file.styles.iter().enumerate().map(|(i, r)| (r, project.styles.get(i).map(|s| &s.labels))));
+    let mut notices = count(pairs, &project.name, "the project");
     notices.extend(as_notices(refused_reference_scales(
         file.maps.iter().chain(file.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers),
     )));
@@ -974,11 +1189,11 @@ pub(crate) fn map_notices(text: &str, map: &rustgis_map::Map, diagrams: bool, st
     };
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, &map.layers);
-        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), &map.name, "the map file");
+        let mut notices = count(pairs.iter().map(|(raw, l)| (*raw, Some(&l.labels))), &map.name, "the map file");
         notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (map.layers.as_slice(), *l)))));
         return only(notices, false);
     }
-    let mut notices = count(raw.layers.iter(), map.layers.iter().map(|l| &l.labels), &map.name, "the map file");
+    let mut notices = count(pair_all_layers(&raw.layers, &map.layers).into_iter(), &map.name, "the map file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
     }
@@ -1068,11 +1283,11 @@ pub(crate) fn group_file_notices(
     };
     if styles_only {
         let pairs = pairs_for_styles(&raw.layers, layers);
-        let mut notices = count(pairs.iter().map(|(raw, _)| *raw), pairs.iter().map(|(_, l)| &l.labels), name, "the layer file");
+        let mut notices = count(pairs.iter().map(|(raw, l)| (*raw, Some(&l.labels))), name, "the layer file");
         notices.extend(as_notices(unfollowed_guides_of(pairs.iter().map(|(_, l)| (layers, *l)))));
         return only(notices, false);
     }
-    let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
+    let mut notices = count(pair_all_layers(&raw.layers, layers).into_iter(), name, "the layer file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(raw.layers.iter())));
     }
@@ -1089,12 +1304,95 @@ pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bo
         if layer.is_raster() || layer.geometry_type() == rustgis_data::GeometryType::None {
             return Vec::new();
         }
-        return only(count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file"), false);
+        return only(count(std::iter::once((&raw, Some(&layer.labels))), &layer.name, "the layer file"), false);
     }
-    let mut notices = count(std::iter::once(&raw), std::iter::once(&layer.labels), &layer.name, "the layer file");
+    let mut notices = count(std::iter::once((&raw, Some(&layer.labels))), &layer.name, "the layer file");
     if diagrams {
         notices.extend(as_notices(refused_reference_scales(std::iter::once(&raw))));
     }
     notices.extend(as_notices(hidden(std::iter::once(layer))));
     only(notices, diagrams)
+}
+
+/// The same audit for a style file (`style.add`), its styles a bare list or under `styles`, as
+/// a project's own `styles` are audited (#4706): only the styles `added` marks, in the file's
+/// order, as `styles` are; `name` names the notices. If the audit still can't read the file, it
+/// says the label settings couldn't be checked.
+pub(crate) fn style_file_notices(text: &str, styles: &[crate::project::StyleItem], added: &[bool], name: &str) -> Vec<ReadNotice> {
+    /// A style as the audit reads it: its labels alone, from a style written as an object. A style
+    /// holds no layer members, and the reader ignores any a file has, so the audit doesn't read
+    /// them either: an odd one can't stop it. A style written as a list (name, geometry, renderer,
+    /// labels, ...) is counted as `listed`, its label settings not checked (said with a count), as
+    /// a class written as a list is.
+    #[derive(Default)]
+    struct Style {
+        labels: Labels,
+        listed: bool,
+    }
+    impl<'de> Deserialize<'de> for Style {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct Object {
+                #[serde(default)]
+                labels: Labels,
+            }
+            struct Entry;
+            impl<'de> Visitor<'de> for Entry {
+                type Value = Style;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a style")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Style, A::Error> {
+                    Object::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        .map(|o| Style { labels: o.labels, listed: false })
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Style, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Style { listed: true, ..Style::default() })
+                }
+            }
+            d.deserialize_any(Entry)
+        }
+    }
+    #[derive(Deserialize)]
+    struct StyleFile {
+        styles: Vec<Style>,
+    }
+    let raw = if text.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<Style>>(text)
+    } else {
+        serde_json::from_str::<StyleFile>(text).map(|file| file.styles)
+    };
+    let Ok(raw) = raw else {
+        // The styles were read, so this is the audit's limit, not the file's: said, not passed over.
+        return vec![ReadNotice::from(format!(
+            "{}: the label settings of the style file couldn't be checked for what reading them changed",
+            crate::project::short_name(name)
+        ))];
+    };
+    // The styles added and read as objects are audited; those added as lists are only counted.
+    let added_listed: Vec<bool> = raw.iter().map(|s| s.listed).collect();
+    let is_listed = |i: &usize| added_listed.get(*i).copied().unwrap_or(false);
+    let is_added = |i: &usize| added.get(*i).copied().unwrap_or(false);
+    let listed = (0..raw.len()).filter(|i| is_added(i) && is_listed(i)).count();
+    let audited = |i: &usize| is_added(i) && !is_listed(i);
+    let raw: Vec<Layer> = raw
+        .into_iter()
+        .map(|s| Layer {
+            id: None,
+            name: String::new(),
+            labels: s.labels,
+            reference_scale: None,
+            diagram: rustgis_map::diagram::DiagramAudit::default(),
+        })
+        .collect();
+    let pairs = raw.iter().enumerate().filter(|(i, _)| audited(i)).map(|(i, l)| (l, styles.get(i).map(|s| &s.labels)));
+    let mut notices = only(count(pairs, name, "the style file"), false);
+    if listed > 0 {
+        notices.push(ReadNotice::from(format!(
+            "{}: {listed} style(s) written as a list, their label settings not checked for what reading them changed while opening the style file",
+            crate::project::short_name(name)
+        )));
+    }
+    notices
 }

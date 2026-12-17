@@ -647,6 +647,8 @@ struct Reopened {
     /// The server refused this attempt's password: desktop database reopen only.
     #[cfg(not(target_arch = "wasm32"))]
     refused: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    failures: crate::notice_text::SourceFailures,
     password_saved: Option<bool>,
     /// A store save was asked for and failed: the fixed warning belongs to this case only.
     save_failed: bool,
@@ -665,7 +667,7 @@ enum ReopenMode {
 fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: ReopenMode) -> Reopened {
     let Some(key) = crate::connections::database_key(&c.address) else { return Reopened::default() };
     let mut result = Reopened::default();
-    let mut first_error = None;
+    let mut refusal = None;
     for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         let Some(src) = layer.source.as_mut().filter(|src| match mode {
             // One still opening off the frame isn't counted: it says how it opened as it lands.
@@ -684,7 +686,11 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             // The server has already refused this attempt's password: the group's other layers
             // must not send it again (one attempt per database, typed or saved).
             src.login = true;
-            src.error = first_error.clone();
+            src.clear_error();
+            src.error = refusal.clone();
+            if let Some(error) = src.error_unsaid() {
+                result.failures.push(&error, layer.name.clone());
+            }
             result.failed += 1;
             continue;
         }
@@ -697,16 +703,22 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             Err(e) => {
                 result.failed += 1;
                 result.refused |= src.login;
-                first_error.get_or_insert(e);
+                if src.login {
+                    refusal = Some(e.clone());
+                }
+                // This attempt is reported below; later scans must not report it again.
+                let _ = src.error_unsaid();
+                result.failures.push(&e, layer.name.clone());
             }
         }
     }
-    reopened(s, c, saved, session, &key, result, first_error)
+    reopened(s, c, saved, session, &key, result, matches!(mode, ReopenMode::Automatic))
 }
 
 /// Says how a connection's layers reopened and asks again for a password the server refused:
 /// after [`reopen`], or once the layers a window opened off the frame have all landed
-/// ([`logins::notice_landed`]).
+/// ([`logins::notice_landed`]). Failures of an `automatic` reopening are left to the layers' Needs
+/// attention rows; those of a login are its answer, said with a toast too.
 #[cfg(not(target_arch = "wasm32"))]
 fn reopened(
     s: &mut Session,
@@ -714,8 +726,8 @@ fn reopened(
     saved: bool,
     session: bool,
     key: &(&'static str, String),
-    result: Reopened,
-    first_error: Option<String>,
+    mut result: Reopened,
+    automatic: bool,
 ) -> Reopened {
     let key = key.clone();
     if result.refused {
@@ -756,16 +768,14 @@ fn reopened(
     if result.opened > 0 {
         s.notify(format!("{} layer(s) from the connection '{}' opened again", result.opened, c.name), false);
     }
-    if result.failed > 0 {
-        s.notify(
-            format!(
-                "{} layer(s) from the connection '{}' still can't be read: {}",
-                result.failed,
-                c.name,
-                first_error.as_deref().unwrap_or("")
-            ),
-            true,
-        );
+    for notice in std::mem::take(&mut result.failures).notices(false) {
+        // The connection subject is kept alongside the actual failed layers.
+        let text = rustgis_data::error::ErrorCode::with_context(&notice.english(), format!("connection '{}'", c.name));
+        if automatic {
+            s.notify_source_attention(text.into());
+        } else {
+            s.notify(text, true);
+        }
     }
     result
 }

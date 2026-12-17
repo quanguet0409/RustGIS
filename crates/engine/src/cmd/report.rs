@@ -578,7 +578,9 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
             None => "New Report: the report's name is made from the layer's name and keeps its first 200 characters".to_string(),
         });
     }
-    let mut r = Report { name, layer: layer.name.clone(), ..Report::default() };
+    let mut r = Report::default();
+    r.name = name;
+    r.layer = layer.name.clone();
     // A title made from a long layer name keeps its first 500 characters, as a title given must.
     let title_cut = title.is_none() && layer.name.chars().count() > 500;
     r.title = title.unwrap_or_else(|| layer.name.chars().take(500).collect());
@@ -612,7 +614,7 @@ fn new_report(s: &mut Session, p: &Value) -> CmdResult {
     };
     r.groups = fields_of("groups", "a report groups by", MAX_GROUPS)?;
     if let Some(w) = ps(p, "where").map(str::trim).filter(|w| !w.is_empty()) {
-        rustgis_data::query::parse(w, ds)?;
+        rustgis_data::query::parse_with_diagnostics(w, ds)?;
         r.where_clause = w.to_string();
     }
     r.selected_only = b(p, "selectedOnly").unwrap_or(false);
@@ -712,7 +714,7 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(w) = ps(p, "where") {
         let w = w.trim();
         if !w.is_empty() {
-            rustgis_data::query::parse(w, &l.ok_or("the report's layer isn't in the project")?.dataset)?;
+            rustgis_data::query::parse_with_diagnostics(w, &l.ok_or("the report's layer isn't in the project")?.dataset)?;
         }
         r.where_clause = w.to_string();
     }

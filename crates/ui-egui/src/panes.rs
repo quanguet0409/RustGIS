@@ -66,8 +66,14 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     if app.ui.right != Some(RightPane::TimeSeries) && app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "ts_point") {
         app.workflow.pick = None;
     }
-    // So for the spectral profile's points, which it goes on picking until turned off.
-    if app.ui.right != Some(RightPane::Workflows) && app.workflow.pick.as_ref().is_some_and(|p| p.purpose == crate::spectralui::PURPOSE) {
+    // So for the spectral profile's points and control points, which go on being picked until turned off.
+    if app.ui.right != Some(RightPane::Workflows)
+        && app
+            .workflow
+            .pick
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::spectralui::PURPOSE || p.purpose == crate::analysispane::GCP_PURPOSE)
+    {
         app.workflow.pick = None;
     }
     // A failed renderer switch waits for a field only while the Symbology pane shows its layer.
@@ -2436,7 +2442,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
                     ("renderer", tl_raw!(rl.style.renderer.label())),
                 ],
             ),
-            None if rl.error.is_none() && rl.reads_in_place() => tl!("Reading in place…").to_string(),
+            None if rl.loading() => raster_reading(rl).to_string(),
             None => crate::i18n::fmt(
                 "The raster's data couldn't be read: {error}",
                 &[("error", rl.error.as_deref().or(rl.path.as_deref()).unwrap_or(""))],
@@ -3234,6 +3240,12 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "gpkg",
                         "duckdb",
                         "ddb",
+                        // ArcGIS packages, unpacked and their data added (#4159).
+                        "ppkx",
+                        "mpkx",
+                        "lpkx",
+                        "mpk",
+                        "lpk",
                         "rgis",
                         "rgisx",
                         "rgispkg",
@@ -3350,6 +3362,10 @@ pub struct GpForm {
     /// A built-in tool running on a thread of its own, likewise (the browser runs them at once).
     #[cfg(not(target_arch = "wasm32"))]
     pub tool_run: Option<ToolJob>,
+    /// The tool whose Run is waiting at a blank output's Save As picker.
+    pub picking_save: Option<&'static str>,
+    /// Counts tool form openings so a picker answering for an earlier form is discarded.
+    pub generation: u64,
     /// Files picked in the browser for file parameters, which have no paths there: (name,
     /// contents), sent with the run while the parameter still shows that name.
     pub files: HashMap<&'static str, (String, Vec<u8>)>,
@@ -3666,6 +3682,8 @@ impl GpForm {
     /// or a mask would (#1517). A built-in tool's is filled as before; the form shows Generate
     /// Tessellation's, the only one, when its options ask for it (`applies`).
     pub fn open(&mut self, tool: Option<&'static str>, s: &Session) {
+        self.generation = self.generation.wrapping_add(1);
+        self.picking_save = None;
         self.tool = tool;
         self.values.clear();
         self.tables.clear();
@@ -3678,12 +3696,16 @@ impl GpForm {
         for p in spec.params {
             let v = match p.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer
-                    if external && !p.required =>
+                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork")) && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
                     serde_json::from_str::<String>(p.default).ok().filter(|n| !n.is_empty())
                 }
+                ParamKind::VectorLayer if spec.id == "traceNetwork" => active
+                    .filter(|l| l.geometry_type() == GeometryType::Polyline)
+                    .or_else(|| s.map().layers.iter().find(|l| l.geometry_type() == GeometryType::Polyline))
+                    .map(|l| l.name.clone()),
                 ParamKind::Layer => active.map(|l| l.name.clone()),
                 ParamKind::PolygonLayer => active
                     .filter(|l| l.geometry_type() == GeometryType::Polygon)
@@ -3825,6 +3847,22 @@ fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
 }
 
 /// Where to get the GeoLibre tools when the runner isn't installed (desktop and CLI builds only).
+/// Sets the GeoLibre runner chosen in Locate and remembers it.
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_located(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
+    let Some(path) = picked else { return Ok(Value::Null) };
+    match app.run("gp.setGeolibre", json!({"path": path})) {
+        Ok(_) => {
+            if let Some(save) = &app.services.save_pref {
+                save("geolibre_runner", &path);
+            }
+            app.gp.install_error = None;
+        }
+        Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
+    }
+    Ok(Value::Null)
+}
+
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
     // revision and make the views redraw. The status itself is cached in the runner module.
@@ -3890,20 +3928,8 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             );
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        if ui.small_button(tl!("Locate…")).clicked()
-                            && let Some(path) =
-                                crate::filedialog::FileDialog::new().set_title(tl!("Locate the GeoLibre runner")).pick_file()
-                        {
-                            let path = path.display().to_string();
-                            match app.run("gp.setGeolibre", json!({"path": path})) {
-                                Ok(_) => {
-                                    if let Some(save) = &app.services.save_pref {
-                                        save("geolibre_runner", &path);
-                                    }
-                                    app.gp.install_error = None;
-                                }
-                                Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
-                            }
+                        if ui.small_button(tl!("Locate…")).clicked() {
+                            let _ = app.ask_open_file(Some(tl!("Locate the GeoLibre runner")), &[], None, geolibre_located);
                         }
                     });
                 }
@@ -4306,6 +4332,213 @@ fn tool_matches(q: &str, tool: &rustgis_engine::analysis::ToolSpec) -> bool {
         })
 }
 
+/// Whether parameter `name` applies to the options picked in the tool form.
+fn param_applies(app: &RustGisApp, spec: &rustgis_engine::analysis::ToolSpec, name: &str) -> bool {
+    let value = |n: &str| {
+        let text = app.gp.values.get(n).cloned().unwrap_or_default();
+        if spec.params.iter().any(|p| p.name == n && crate::fieldlists::input(p.kind).is_some()) {
+            let value = crate::fieldlists::form_value(&text);
+            value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
+        } else {
+            text
+        }
+    };
+    rustgis_engine::analysis::param_applies(spec.id, name, &value)
+}
+
+fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
+    // JSON turns non-finite numbers into null, which these tools read as the
+    // default snap distance. Keep the text for their distance validator.
+    let snap = name == "snapDistance" && matches!(tool, "traceNetwork" | "serviceArea" | "odCostMatrix");
+    match text.trim().parse::<f64>() {
+        Ok(n) if !snap || n.is_finite() => json!(n),
+        _ => json!(text),
+    }
+}
+
+/// Builds the form's parameters and starts the tool run.
+fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+    let mut params = serde_json::Map::new();
+    // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
+    // every parameter, so it gets only those it declares.
+    let builtin = rustgis_engine::analysis::external_source(spec).is_none();
+    let plugin = spec.id.starts_with(rustgis_engine::plugins::PREFIX);
+    for p in spec.params.iter().filter(|p| param_applies(app, spec, p.name)) {
+        if let Some(v) = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty()) {
+            let val = match (p.kind, app.gp.tables.get(p.name)) {
+                // A table goes by its id: a number, which no name is taken for. Its name
+                // goes beside it (`input_name`) for whoever reads the run afterwards; the
+                // tools read only the parameters they know.
+                (ParamKind::Layer, Some(id)) => {
+                    let note = format!("{}_name", p.name);
+                    if !plugin && !spec.params.iter().any(|q| q.name == note) {
+                        params.insert(note, json!(v));
+                    }
+                    if builtin { json!(id) } else { json!(id.to_string()) }
+                }
+                (ParamKind::Number, _) => tool_form_number(spec.id, p.name, v),
+                // A file picked in the browser goes with its contents.
+                (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
+                    use base64::Engine;
+                    let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
+                    json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+                }
+                (ParamKind::Fields { .. } | ParamKind::FieldStatistics { .. }, _) => crate::fieldlists::form_value(v),
+                (ParamKind::Bool, _) => json!(v == "true"),
+                _ => json!(v),
+            };
+            params.insert(p.name.to_string(), val);
+        }
+    }
+    let params = Value::Object(params);
+    if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
+        // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
+        match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
+            Ok(run) => {
+                let (id, slot) = (run.id, crate::Slot::default());
+                if let Some(start) = &app.services.geolibre_run {
+                    start(run, slot.clone());
+                }
+                app.gp.web_run = Some((id, spec.id, slot));
+                app.gp.last = None;
+            }
+            Err(e) => app.gp.last = Some((false, vec![e])),
+        }
+    } else if plugin && !cfg!(target_arch = "wasm32") {
+        // On a thread of its own: a plugin tool may run for minutes.
+        #[cfg(not(target_arch = "wasm32"))]
+        start_plugin_run(app, spec.id, &params, ctx);
+    } else if !cfg!(target_arch = "wasm32") {
+        // A built-in tool too, with its progress and Cancel; the browser has no threads.
+        #[cfg(not(target_arch = "wasm32"))]
+        start_tool_run(app, spec.id, &params, ctx);
+    } else {
+        let r = app.run("gp.run", json!({"tool": spec.id, "params": params}));
+        app.gp.last = Some(match r {
+            Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
+            Err(e) => (false, vec![e]),
+        });
+        app.map.invalidate();
+    }
+}
+
+/// A resolved input binding for a tool form, kept across its asynchronous output pickers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum GpBinding {
+    /// A layer input the tool resolves by this name; also keeps the id/instance it resolved to.
+    Layer {
+        id: u32,
+        instance: u64,
+        name: String,
+    },
+    Table {
+        id: u32,
+        instance: u64,
+    },
+}
+
+/// Resolves the tool form's non-empty layer/table inputs to live identities before a picker opens.
+#[cfg(not(target_arch = "wasm32"))]
+fn input_bindings(app: &RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec) -> Vec<(&'static str, GpBinding)> {
+    let map = app.session.map();
+    spec.params
+        .iter()
+        .filter_map(|p| {
+            let value = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty())?;
+            match p.kind {
+                ParamKind::Layer => {
+                    if let Some(id) = app.gp.tables.get(p.name).copied() {
+                        app.session.project.table(id).map(|t| (p.name, GpBinding::Table { id, instance: t.instance_id() }))
+                    } else {
+                        map.layer_by_name(value)
+                            .map(|l| (p.name, GpBinding::Layer { id: l.id, instance: l.instance_id(), name: value.clone() }))
+                    }
+                }
+                ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer => map
+                    .layer_by_name(value)
+                    .map(|l| (p.name, GpBinding::Layer { id: l.id, instance: l.instance_id(), name: value.clone() })),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether every captured input binding still resolves to the same live layer/table.
+#[cfg(not(target_arch = "wasm32"))]
+fn bindings_alive(app: &RustGisApp, bindings: &[(&'static str, GpBinding)]) -> bool {
+    let map = app.session.map();
+    bindings.iter().all(|(_, binding)| match binding {
+        GpBinding::Layer { id, instance, name } => {
+            map.layer(*id).is_some_and(|l| l.instance_id() == *instance)
+                && map.layer_by_name(name).is_some_and(|l| l.id == *id && l.instance_id() == *instance)
+        }
+        GpBinding::Table { id, instance } => app.session.project.table(*id).is_some_and(|t| t.instance_id() == *instance),
+    })
+}
+
+/// Fills a blank Save File output through Save As, one after another, then starts the tool run.
+/// Cancelling leaves the tool unrun.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_tool_run(
+    app: &mut RustGisApp,
+    spec: &'static rustgis_engine::analysis::ToolSpec,
+    ctx: egui::Context,
+    opened: u64,
+    owner: crate::dialogs::MapOwner,
+    bindings: Vec<(&'static str, GpBinding)>,
+) -> Result<Value, String> {
+    let generation = app.gp.generation;
+    if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) || !bindings_alive(app, &bindings) {
+        if app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
+            app.gp.picking_save = None;
+        }
+        return Ok(Value::Null);
+    }
+    for p in spec.params {
+        if let ParamKind::SaveFile { ext } = p.kind
+            && app.gp.values.get(p.name).is_none_or(|v| v.trim().is_empty())
+        {
+            let input = output_layer(spec).and_then(|p| app.gp.values.get(p.name)).cloned().unwrap_or_else(|| "output".to_string());
+            let name = format!("{input}.{ext}");
+            let param = p.name;
+            let next = ctx.clone();
+            app.gp.picking_save = Some(spec.id);
+            let result = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
+                if app.gp.generation != generation {
+                    if picked.is_some() {
+                        crate::stale_pick(app, crate::tl!("the tool form"));
+                    }
+                    return Ok(Value::Null);
+                }
+                if app.gp.picking_save == Some(spec.id) {
+                    app.gp.picking_save = None;
+                }
+                let Some(path) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool"));
+                    return Ok(Value::Null);
+                }
+                if !bindings_alive(app, &bindings) {
+                    crate::stale_pick(app, crate::tl!("the input layer or table"));
+                    return Ok(Value::Null);
+                }
+                app.gp.values.insert(param, path);
+                finish_tool_run(app, spec, next, opened, owner, bindings)
+            });
+            if result.is_err() && app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
+                app.gp.picking_save = None;
+            }
+            return result;
+        }
+    }
+    app.gp.picking_save = None;
+    launch_tool_form(app, spec, &ctx);
+    Ok(Value::Null)
+}
+
 fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let Some(spec) = app.gp.tool.and_then(rustgis_engine::analysis::tool) else {
         // Tool finder, under the tool running, if one is.
@@ -4520,20 +4753,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let mut browse_for = None;
     // A parameter that doesn't apply to the options picked (Spatial Join's search distance with
     // Intersects) is hidden, and left out of the run.
-    let applies = |app: &RustGisApp, name: &str| {
-        let value = |n: &str| {
-            let text = app.gp.values.get(n).cloned().unwrap_or_default();
-            if spec.params.iter().any(|p| p.name == n && crate::fieldlists::input(p.kind).is_some()) {
-                let value = crate::fieldlists::form_value(&text);
-                value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
-            } else {
-                text
-            }
-        };
-        rustgis_engine::analysis::param_applies(spec.id, name, &value)
-    };
     for p in spec.params {
-        if !applies(app, p.name) {
+        if !param_applies(app, spec, p.name) {
             continue;
         }
         let label = ui.label(egui::RichText::new(format!("{}{}", tl!(p.label), if p.required { " *" } else { "" })).size(12.0));
@@ -4762,9 +4983,19 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let name = app.gp.values.get(param).filter(|v| !v.trim().is_empty()).cloned().unwrap_or_else(|| {
                     format!("{}.{}", named_after.and_then(|n| app.gp.values.get(n)).map(String::as_str).unwrap_or("output"), ext)
                 });
-                if let Some(path) = crate::dialogs::pick_save(&name, &[ext], tl!(p.label)) {
-                    app.gp.values.insert(param, path);
-                }
+                let tool = spec.id;
+                let generation = app.gp.generation;
+                let owner = crate::dialogs::MapOwner::of(&app.session);
+                let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
+                    if let Some(path) = picked {
+                        if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                            crate::stale_pick(app, crate::tl!("the project, map or tool form"));
+                            return Ok(Value::Null);
+                        }
+                        app.gp.values.insert(param, path);
+                    }
+                    Ok(Value::Null)
+                });
             }
             #[cfg(target_arch = "wasm32")]
             let _ = ext;
@@ -4777,81 +5008,17 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // One browser run at a time, and one background run.
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && app.gp.tool_run.is_none() && !waits_for_geolibre_install(app, spec);
+        let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
-            for p in spec.params {
-                if let ParamKind::SaveFile { ext } = p.kind
-                    && app.gp.values.get(p.name).is_none_or(|v| v.trim().is_empty())
-                {
-                    let input = named_after.and_then(|n| app.gp.values.get(n)).map(String::as_str).unwrap_or("output");
-                    let Some(path) = crate::dialogs::pick_save(&format!("{input}.{ext}"), &[ext], tl!(p.label)) else { return };
-                    app.gp.values.insert(p.name, path);
-                }
+            {
+                let owner = crate::dialogs::MapOwner::of(&app.session);
+                let bindings = input_bindings(app, spec);
+                let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened, owner, bindings);
             }
-            let mut params = serde_json::Map::new();
-            // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
-            // every parameter, so it gets only those it declares.
-            let builtin = rustgis_engine::analysis::external_source(spec).is_none();
-            let plugin = spec.id.starts_with(rustgis_engine::plugins::PREFIX);
-            for p in spec.params.iter().filter(|p| applies(app, p.name)) {
-                if let Some(v) = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty()) {
-                    let val = match (p.kind, app.gp.tables.get(p.name)) {
-                        // A table goes by its id: a number, which no name is taken for. Its name
-                        // goes beside it (`input_name`) for whoever reads the run afterwards; the
-                        // tools read only the parameters they know.
-                        (ParamKind::Layer, Some(id)) => {
-                            let note = format!("{}_name", p.name);
-                            if !plugin && !spec.params.iter().any(|q| q.name == note) {
-                                params.insert(note, json!(v));
-                            }
-                            if builtin { json!(id) } else { json!(id.to_string()) }
-                        }
-                        (ParamKind::Number, _) => v.trim().parse::<f64>().map(|n| json!(n)).unwrap_or(json!(v)),
-                        // A file picked in the browser goes with its contents.
-                        (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
-                            use base64::Engine;
-                            let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
-                            json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
-                        }
-                        (ParamKind::Fields { .. } | ParamKind::FieldStatistics { .. }, _) => crate::fieldlists::form_value(v),
-                        (ParamKind::Bool, _) => json!(v == "true"),
-                        _ => json!(v),
-                    };
-                    params.insert(p.name.to_string(), val);
-                }
-            }
-            let params = Value::Object(params);
-            if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
-                // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
-                match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
-                    Ok(run) => {
-                        let (id, slot) = (run.id, crate::Slot::default());
-                        if let Some(start) = &app.services.geolibre_run {
-                            start(run, slot.clone());
-                        }
-                        app.gp.web_run = Some((id, spec.id, slot));
-                        app.gp.last = None;
-                    }
-                    Err(e) => app.gp.last = Some((false, vec![e])),
-                }
-            } else if plugin && !cfg!(target_arch = "wasm32") {
-                // On a thread of its own: a plugin tool may run for minutes.
-                #[cfg(not(target_arch = "wasm32"))]
-                start_plugin_run(app, spec.id, &params, ui.ctx());
-            } else if !cfg!(target_arch = "wasm32") {
-                // A built-in tool too, with its progress and Cancel; the browser has no threads.
-                #[cfg(not(target_arch = "wasm32"))]
-                start_tool_run(app, spec.id, &params, ui.ctx());
-            } else {
-                let r = app.run("gp.run", json!({"tool": spec.id, "params": params}));
-                app.gp.last = Some(match r {
-                    Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
-                    Err(e) => (false, vec![e]),
-                });
-                app.map.invalidate();
-            }
+            #[cfg(target_arch = "wasm32")]
+            launch_tool_form(app, spec, ui.ctx());
         }
     });
     run_status(app, ui, t);
@@ -4953,6 +5120,44 @@ fn save_as_starts_with_a_file_name() {
     assert_eq!(save_name(None, None, &[]), "output");
 }
 
+/// Opens the folder or Save As picker for a plugin tool's folder or file-to-write parameter.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_tool_folder_or_save(
+    app: &mut RustGisApp,
+    tool: &'static str,
+    d: &rustgis_engine::plugins::ParamDecl,
+    param: &'static str,
+    label: &str,
+) {
+    let generation = app.gp.generation;
+    let owner = crate::dialogs::MapOwner::of(&app.session);
+    if d.kind == "folder" {
+        let _ = app.ask_folder(None, move |app, picked| {
+            if let Some(path) = picked {
+                if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool form"));
+                    return Ok(Value::Null);
+                }
+                app.gp.values.insert(param, path);
+            }
+            Ok(Value::Null)
+        });
+    } else {
+        let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
+        let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
+        let _ = app.ask_save(&name, &exts, label, move |app, picked| {
+            if let Some(path) = picked {
+                if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool form"));
+                    return Ok(Value::Null);
+                }
+                app.gp.values.insert(param, path);
+            }
+            Ok(Value::Null)
+        });
+    }
+}
+
 /// Picks what a tool's path parameter names: its path on the desktop, and in the browser, which
 /// has no paths, the file itself (it arrives in [`received_file`]). A plugin's folder or file to
 /// write opens the folder or Save As picker; only process plugins have those, so desktop only.
@@ -4960,16 +5165,7 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     let decl = rustgis_engine::plugins::tools::path_param(tool, param);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = decl.as_ref().filter(|d| d.kind == "folder" || d.mode == rustgis_engine::plugins::manifest::FileMode::Save) {
-        let picked = if d.kind == "folder" {
-            crate::dialogs::pick_folder()
-        } else {
-            let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
-            let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
-            crate::dialogs::pick_save(&name, &exts, label)
-        };
-        if let Some(path) = picked {
-            app.gp.values.insert(param, path);
-        }
+        pick_tool_folder_or_save(app, tool, d, param, label);
         return;
     }
     #[cfg(target_arch = "wasm32")]
@@ -5102,6 +5298,65 @@ fn pending_symbology(app: &RustGisApp, ctx: &egui::Context) -> Option<PendingSym
         clear_pending_symbology(ctx);
     }
     current.then_some(pending)
+}
+
+/// The Symbology pane's Merge features box (`layer.mergeFeatures`) for a polygon or line layer `l`.
+fn merge_features_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer, g: GeometryType) {
+    let mut on = l.merged;
+    let tip = if g == GeometryType::Polygon {
+        tl!(
+            "Draw the polygons of each class as one shape, without the outlines between neighbours; selection, labels and editing keep the features"
+        )
+    } else {
+        tl!(
+            "Join the lines of each class end to end where two meet, so dashes and markers run on; selection, labels and editing keep the features"
+        )
+    };
+    if ui.checkbox(&mut on, tl!("Merge features")).on_hover_text(tip).changed() {
+        let _ = app.run("layer.mergeFeatures", json!({"on": on}));
+    }
+}
+
+/// The Symbology pane's Fill outside box (`layer.invertPolygons`) for a polygon layer `l`.
+fn fill_outside_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer) {
+    let mut on = l.inverted;
+    let tip = tl!(
+        "Fill the map outside the polygons with each class's symbol, for a mask around a study area; with Merge features, outlined along the merged edges only"
+    );
+    if ui.checkbox(&mut on, tl!("Fill outside")).on_hover_text(tip).changed() {
+        let _ = app.run("layer.invertPolygons", json!({"on": on}));
+    }
+}
+
+/// Under the Fill outside box: a layer set to be filled outside its polygons that draws them as
+/// they are ([`rustgis_engine::map::Layer::inverted_apart_on`]).
+fn inverted_but_drawn(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
+    let Some(_) = l.inverted_apart_on(globe, l.source.is_some()) else { return };
+    let text = if !l.inverts() {
+        tl!("Not filled outside while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.source.is_some() {
+        tl!("Not filled outside while read in place from its file: Load All Features fills outside them")
+    } else {
+        tl!("Not filled outside on the globe: the flat map fills outside them")
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
+}
+
+/// Under the Merge features box: a layer set to merge whose features are styled one by one, so
+/// drawn apart.
+fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
+    let text = if l.merged_apart().is_some() {
+        tl!("Not merged while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() && globe {
+        tl!("Not merged while read in place from its file and on the globe: Load All Features and the flat map merge them")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() {
+        tl!("Not merged while read in place from its file: Load All Features merges them")
+    } else if l.merged_apart_on(globe).is_some() {
+        tl!("Not merged on the globe: the flat map merges them")
+    } else {
+        return;
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
 }
 
 /// Shows the active layer's renderer controls, including No Fill for polygon layers.
@@ -5247,17 +5502,33 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     if l.has_geometry(GeometryType::Polygon) && !l.graphics {
         let hidden = l.no_fill.is_some();
-        if ui
-            .button(tl!(if hidden { "Restore Fill" } else { "No Fill" }))
-            .on_hover_text(tl!(if hidden {
-                "Restore polygon fills hidden by No Fill, keeping their colors and outlines."
-            } else {
-                "Draw only polygon outlines, keeping their colors and widths."
-            }))
-            .clicked()
-        {
-            let _ = app.run(if hidden { "layer.restoreFill" } else { "layer.noFill" }, Value::Null);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tl!(if hidden { "Restore Fill" } else { "No Fill" }))
+                .on_hover_text(tl!(if hidden {
+                    "Restore polygon fills hidden by No Fill, keeping their colors and outlines."
+                } else {
+                    "Draw only polygon outlines, keeping their colors and widths."
+                }))
+                .clicked()
+            {
+                let _ = app.run(if hidden { "layer.restoreFill" } else { "layer.noFill" }, Value::Null);
+            }
+            // On No Fill's row: the pane keeps its height.
+            if g == GeometryType::Polygon {
+                merge_features_box(app, ui, &l, g);
+                fill_outside_box(app, ui, &l);
+            }
+        });
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
+        if g == GeometryType::Polygon {
+            inverted_but_drawn(ui, &l, app.session.map().projection.is_globe(), t);
         }
+        ui.add_space(6.0);
+    }
+    if g == GeometryType::Polyline && !l.graphics {
+        merge_features_box(app, ui, &l, g);
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
         ui.add_space(6.0);
     }
     if let Some(pending) = pending_symbology(app, ui.ctx()) {
@@ -8125,7 +8396,9 @@ pub(crate) fn expression_box(
         .inner;
     // Check syntax and fields while typing; the applying command validates area values once.
     let text = buf.trim();
-    let error = (text != cur.trim() && !text.is_empty()).then(|| rustgis_engine::data::query::parse_fields(text, ds).err()).flatten();
+    let error = (text != cur.trim() && !text.is_empty())
+        .then(|| rustgis_engine::data::query::parse_fields_with_diagnostics(text, ds).err())
+        .flatten();
     let mut apply = None;
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<(String, String)>(typing));
@@ -8145,7 +8418,7 @@ pub(crate) fn expression_box(
     // Not while a word is still being chosen from the list (`pop_`, with `pop_est` offered).
     let shown = (focused || r.lost_focus() || kept.is_some()) && !crate::exprcomplete::offering(ui, id);
     if let Some(e) = error.filter(|_| shown) {
-        ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+        ui.push_id(id.with("diagnostic"), |ui| crate::diagnosticlog::invalid_expression(ui, &e, t));
     }
     apply
 }
@@ -8625,6 +8898,28 @@ fn history_menu(app: &mut RustGisApp, ui: &mut Ui, i: usize, h: &rustgis_engine:
     }
 }
 
+/// Writes the history script to the path picked, and says it opens the saved project.
+#[cfg(not(target_arch = "wasm32"))]
+fn history_script_saved(app: &mut RustGisApp, picked: Option<String>, bytes: Vec<u8>) -> Result<Value, String> {
+    let Some(path) = picked else { return Ok(Value::Null) };
+    if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
+        app.session.notify(e.to_string(), true);
+        return Ok(Value::Null);
+    }
+    app.session.notify(crate::i18n::fmt("Saved {path}", &[("path", &path)]), false);
+    // The script opens the project's saved file, which lacks what changed since.
+    if app.session.dirty() || app.session.path.is_none() {
+        app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
+    }
+    Ok(Value::Null)
+}
+
+/// Asks where to save the history script on the desktop.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_history_script_path(app: &mut RustGisApp, name: &str, bytes: Vec<u8>) -> Result<Value, String> {
+    app.ask_save(name, &["py"], tl!("Python script"), move |app, picked| history_script_saved(app, picked, bytes))
+}
+
 /// Saves the history as a Python script (#539): downloaded in the browser, else where the user
 /// picks.
 fn save_history_script(app: &mut RustGisApp) {
@@ -8634,18 +8929,15 @@ fn save_history_script(app: &mut RustGisApp) {
             let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
             if app.services.download.is_some() {
                 app.download_bytes(&name, bytes);
-            } else if let Some(path) = crate::dialogs::pick_save(&name, &["py"], tl!("Python script")) {
-                match rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                    Ok(()) => app.session.notify(crate::i18n::fmt("Saved {path}", &[("path", &path)]), false),
-                    Err(e) => return app.session.notify(e.to_string(), true),
+                // The script opens the project's saved file, which lacks what changed since.
+                if app.session.dirty() || app.session.path.is_none() {
+                    app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
                 }
             } else {
-                // Cancelled: nothing was saved.
-                return;
-            }
-            // The script opens the project's saved file, which lacks what changed since.
-            if app.session.dirty() || app.session.path.is_none() {
-                app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = ask_history_script_path(app, &name, bytes);
+                #[cfg(target_arch = "wasm32")]
+                let _ = (name, bytes);
             }
         }
         Err(e) => app.session.notify(e, true),
@@ -8785,12 +9077,20 @@ fn rows_source(rl: &rustgis_engine::map::RasterLayer) -> Vec<(&'static str, Stri
     ]
 }
 
+/// What a raster layer whose pixels are on their way ([`RasterLayer::loading`]) shows meanwhile:
+/// its overview read in place, or its file read off the window as its project opened.
+///
+/// [`RasterLayer::loading`]: rustgis_engine::map::RasterLayer::loading
+pub(crate) fn raster_reading(rl: &rustgis_engine::map::RasterLayer) -> &'static str {
+    if rl.reads_in_place() { tl!("Reading in place…") } else { tl!("Reading the file…") }
+}
+
 fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens) {
     let Some(d) = &rl.data else {
-        // Read in place, its overview is on its way until it lands, or fails (said why).
+        // Its pixels are on their way until they land, or fail (said why).
         match &rl.error {
-            None if rl.reads_in_place() => {
-                ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
+            None if rl.loading() => {
+                ui.label(egui::RichText::new(raster_reading(rl)).color(t.text_dim));
             }
             error => {
                 ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
@@ -8951,9 +9251,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     let Some(rl) = l.raster.clone() else { return };
     let Some(d) = rl.data.clone() else {
-        // Read in place, its overview is on its way until it lands, or fails (as Details says).
-        if rl.error.is_none() && rl.reads_in_place() {
-            ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
+        // Its pixels are on their way until they land, or fail (as Details says).
+        if rl.loading() {
+            ui.label(egui::RichText::new(raster_reading(&rl)).color(t.text_dim));
         } else {
             ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
         }
@@ -10303,6 +10603,20 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn lidar_grid_leaves_the_reference_optional_even_with_an_active_raster() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0., origin_y: 1., pixel_width: 1., pixel_height: -1. };
+        let r = Raster::new("dem", 1, 1, vec![vec![1.]], gt, Crs::Epsg(32618), None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("ui.gp.open", json!({"tool": "lidarGrid"})).unwrap();
+        let input = app.session.map().layer_by_name(&app.gp.values["input"]).unwrap();
+        assert_eq!(input.geometry_type(), GeometryType::Point);
+        assert!(!app.gp.values.contains_key("grid"));
+    }
+
     /// Two rows of the stroke editor committed in one frame both keep theirs: each change is the
     /// fields it changed from the frame's stroke, laid over what was sent before it.
     #[test]
@@ -11084,6 +11398,31 @@ pub(crate) mod tests {
             &fold(crate::i18n::Lang::from_code("pt").map(|pt| crate::i18n::tr_raw(pt, dissolve.name)).unwrap_or("")),
             dissolve
         ));
+    }
+
+    #[test]
+    fn the_form_keeps_invalid_snap_distances_for_validation() {
+        for tool in ["traceNetwork", "serviceArea", "odCostMatrix"] {
+            let snap = |v| tool_form_number(tool, "snapDistance", v);
+            for text in ["NaN", "inf", "-inf", "1e400", "abc"] {
+                assert_eq!(snap(text), json!(text), "{tool}");
+            }
+            assert_eq!(snap("0"), json!(0.0));
+            assert_eq!(snap(" 12.5 "), json!(12.5));
+        }
+        assert_eq!(tool_form_number("odCostMatrix", "cutoff", "NaN"), Value::Null);
+        assert_eq!(tool_form_number("plugin.example", "snapDistance", "inf"), Value::Null);
+    }
+
+    #[test]
+    fn trace_network_starts_without_barriers() {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        app.run("ui.gp.open", json!({"tool":"traceNetwork"})).unwrap();
+        assert_eq!(app.gp.values.get("starts").map(String::as_str), Some("Cities"));
+        assert!(!app.gp.values.contains_key("barriers"));
+        let layer = app.session.map().layer_by_name(&app.gp.values["network"]).unwrap();
+        assert_eq!(layer.geometry_type(), GeometryType::Polyline);
     }
 
     /// An external tool's optional layer inputs stay empty until they're picked, and its required
@@ -12681,6 +13020,24 @@ pub(crate) mod tests {
             h.run_steps(3);
         };
         let renderer = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(id).unwrap().renderer.clone();
+        enter(&mut h, "(c_valid > 1");
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert_eq!((renderer(&h).expression(), h.state().session.undo_depth()), (None, steps));
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.get_by_label("Copy diagnostics").click();
+        let original =
+            rustgis_engine::data::query::parse_fields_with_diagnostics("(c_valid > 1", &h.state().session.map().layer(id).unwrap().dataset)
+                .unwrap_err();
+        let copied = (0..8).any(|_| {
+            h.step();
+            h.output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == &original))
+        });
+        assert!(copied, "Copy diagnostics retains the complete parser result");
         enter(&mut h, "nosuch + 1");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "says why");
         assert_eq!((renderer(&h).expression(), h.state().session.undo_depth()), (None, steps), "not applied");
@@ -14893,6 +15250,89 @@ mod install_completion_tests {
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert!(h.state().session.map().layer_by_name("Downloaded").is_none(), "second undo reverts download");
         assert_eq!(color_of_1(h.state()), orig_color, "second undo never restores uncommitted preview colour");
+    }
+
+    /// A background tool that lands while a class colour is dragged (`poll_tool_run` ->
+    /// `finish_gp`) keeps the preview colour out of its Undo step (#4604): after the release,
+    /// Undo twice leaves the colour the one from before the drag.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_landing_during_class_color_drag_keeps_preview_out_of_undo() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::raster::{RasterLayer, unique_values};
+        use rustgis_engine::map::{Ramp, Rgba};
+
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("Hazard", 3, 1, vec![vec![0.0, 1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut rl = RasterLayer::from_path(r, "hazard.tif");
+        rl.style.renderer = unique_values(rl.data.as_ref().unwrap(), 0, Ramp::Harbour);
+        let RasterRenderer::UniqueValues { values: orig_values, .. } = &rl.style.renderer else { panic!("unique expected") };
+        let orig_color = orig_values[1].1;
+        let before_color = RasterClassColorBefore::capture(&rl, &ClassRef::Value("1".into())).unwrap();
+
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map_mut().add_raster("Hazard", rl);
+        let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
+        let job_id = run.id;
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let done = run.run(&control);
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+        app.gp.tool_run = Some(ToolJob { id: job_id, tool: "buffer", slot, control });
+        let layers = app.session.map().layers.len();
+        let preview_color = Rgba::rgb(11, 22, 33);
+        let committed_color = Rgba::rgb(200, 50, 40);
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(360.0, 400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                finish_class_color_drag(app, ui);
+            },
+            app,
+        );
+        let opened = h.state().session.opened;
+        let map_id = h.state().session.map().instance_id();
+        h.state_mut()
+            .session
+            .map_mut()
+            .layer_mut(id)
+            .unwrap()
+            .raster
+            .as_mut()
+            .unwrap()
+            .set_class_style(&ClassRef::Value("1".into()), Some(preview_color), None)
+            .unwrap();
+        h.state_mut().class_color_drag = Some(ClassColorDrag {
+            opened,
+            map: map_id,
+            layer: id,
+            class: ClassRef::Value("1".into()),
+            preview: preview_color,
+            params: json!({"layer": id, "value": "1", "color": committed_color.hex8()}),
+            before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
+        });
+        let color_of_1 = |app: &RustGisApp| -> Rgba {
+            let rl = app.session.map().layer(id).unwrap().raster.as_ref().unwrap();
+            let RasterRenderer::UniqueValues { values, .. } = &rl.style.renderer else { panic!("unique expected") };
+            values[1].1
+        };
+
+        // The tool lands while the picker is still held.
+        poll_tool_run(h.state_mut(), &egui::Context::default());
+        assert!(h.state().gp.tool_run.is_none(), "the run landed");
+        assert_eq!(h.state().session.map().layers.len(), layers + 1, "the tool's layer was added");
+        assert!(h.state().class_color_drag.is_some(), "the drag stays active");
+        assert_eq!(color_of_1(h.state()), preview_color, "the live preview stays visible");
+
+        // Release: the drag commits as its own step.
+        h.step();
+        assert_eq!(color_of_1(h.state()), committed_color);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(color_of_1(h.state()), orig_color, "first undo restores the pre-drag colour");
+        assert_eq!(h.state().session.map().layers.len(), layers + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.map().layers.len(), layers, "second undo takes the tool back");
+        assert_eq!(color_of_1(h.state()), orig_color, "second undo never restores the preview colour");
     }
 
     /// Desktop autosave recovery copies serialize committed class colours rather than any live

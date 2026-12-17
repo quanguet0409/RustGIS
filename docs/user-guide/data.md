@@ -52,6 +52,11 @@ A DXF drawing opens **Import DXF** when it is picked, dropped or double-clicked:
 coordinate system the drawing's coordinates are in (the map's, to start with; blank keeps them as
 they are) and whether its blocks (图块) are drawn. Drawings dropped together ask one after the
 other, so each keeps its own answers.
+
+If two files in a ZIP match the same Shapefile component, RustGIS stops the whole import.
+Give each Shapefile a distinct name, rename its sidecars to match and zip the files again.
+You can also put each set in a separate folder.
+
 A KML, KMZ, GPX, OpenStreetMap, DXF, LandXML or GeoRSS file, a zip of Shapefiles or a File
 Geodatabase that RustGIS reads itself, with layers of several geometry types, adds its polygons
 first and its points last, so its points are drawn on top, and a KML's ground overlays go under
@@ -101,10 +106,37 @@ members that do not resemble tables, including single-column `README.txt` docume
 skipped with a notice. Give `"crs"` when the archive's text tables use projected coordinates.
 A zipped File Geodatabase must be unzipped first: on the desktop, add the
 `.gdb` folder. The archive reader says this when it finds one, including beside readable files.
-An ArcGIS Pro package (a project package `.ppkx`, map package `.mpkx` or layer package `.lpkx`)
-is a 7z archive, and ArcMap's `.mpk` and `.lpk` are archives 7-Zip opens too. RustGIS doesn't read
-them yet: unpack the package, with 7-Zip for one, and add the data inside, such as its `.gdb` folder. Add Data, Open Project and the
-command line say this when given one.
+An ArcGIS Pro package (a project package `.ppkx`, map package `.mpkx` or layer package `.lpkx`),
+or ArcMap's `.mpk` or `.lpk`, is added as the data it holds. On the desktop and the command line,
+Add Data (and Open Project, the Browser pane and a drop) unpacks it to a folder of its own in the
+[packages folder](../installation.md#settings-data-and-cache-folders) (`RustGIS/Packages` among
+your documents; `RUSTGIS_PACKAGES_DIR` names another), on its read thread with progress and Cancel,
+and a second open reuses that folder. A different package of the same name goes to `Name (2)` and so on.
+It adds what is in the package's `commondata/` folder and in its newest version folder (`p30`
+over `p20`, `v107` over `v10`: ArcGIS keeps a copy of the data for each version it was saved for),
+and says which folder it took. When Add Data asks which layers to add, it lists each dataset by its
+path inside the package (`p30/chile.gdb`), and a layer of one holding several by that path and its
+own name (`p30/chile.gdb/roads`); `"layer"` takes those names, and `info.fileLayers` lists them.
+`"name"` names the layer when one dataset is added; when several are, they keep their own names and
+a notice says so.
+What isn't data is left out and said once, with its
+[loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
+`dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with
+RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). A QGIS style
+(`.qml`) beside a dataset or a text file inside a package isn't applied either, and is counted with
+them. One beside a file, with exactly its name (`roads.qml` beside `roads.shp`), is applied when
+that file is added by itself, from the folder the package was unpacked to; one beside a geodatabase
+(a folder) isn't, so apply it to its layers with Import QGIS Style. A QGIS style beside the package
+file itself (`Chile.qml` beside `Chile.ppkx`) is applied to every layer the package adds, read as
+Add Data reads one beside any file. Data the package holds outside those folders, or in folders nested
+too deep or that can't be read, is counted and said too (`dropped.package-data`), as are its text files (`.txt`, `.dat`) and
+an `.xml` that is neither a dataset's metadata nor a CityGML model: a text file may be a table or
+notes, which can't be told apart surely, so it isn't guessed. Add one by itself with `"layer"` and
+its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is told by its root
+(read from the start of the file, not its name), and is listed and added like any other dataset, picked
+by its path (`p30/city.xml`). The browser has no folder to unpack to,
+and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
+to a format the browser reads (such as a GeoPackage) and add that.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads
@@ -619,7 +651,11 @@ the rows stay saved. Saving that layer again is refused, since it would write th
 twice (its new rows as more new rows); Redo, or Discard PostGIS Edits, brings the layer back in step.
 
 Only what you changed is written: the columns whose values differ, and the geometry when it moved
-(converted back to the table's coordinate system, single or multi type and dimensions). A new row
+(converted back to the table's coordinate system and single or multi type). RustGIS keeps x and y
+only, so where the table holds heights or measures (Z or M), in a column declared with them or in
+the row's own geometry, an edited or new geometry would lose them or be given made-up ones: the
+save is refused and nothing is written. Undo the shape edits to save the rest, or export the layer
+to a new table or file. A new row
 takes the value of its key field, else the table's default key (`serial`, identity), else its
 feature id, and its feature takes the key it was saved with. A new row's empty fields take their
 column's default, NULL when it has none. Fields the table has no column for
@@ -1901,7 +1937,9 @@ immutable object address when the server cannot expose a validator.
 
 On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
 from the part in view while the overview loads in the background. Cancel in the status bar stops
-the overview read. The map can still draw source tiles within its cache budget.
+the overview read. The map can still draw source tiles within its cache budget. A raster turned
+meanwhile (`raster.rotation`) isn't drawn from its tiles on a flat map: the map leaves it out, says
+so, and draws it turned once the overview is ready (after Cancel, use **Reload Data**).
 
 In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
 `"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
@@ -1947,6 +1985,12 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Percent Clip takes 0 to 49 % at each end, Standard Deviation 0.1 to 10, brightness and contrast
+−100 to 100, and gamma 0.1 to 10. A project, map, layer file or offline map holding one past its
+range, as one edited by hand can, opens with it at the nearest end of the range. A notice for each
+of these settings gives the layers, the value in the file and the one drawn (`changed.repaired`).
+Past five layers it names the first five and counts the rest.
 
 **Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
 typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):

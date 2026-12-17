@@ -91,6 +91,7 @@ pub fn commands() -> Vec<C> {
             ds.crs = l.dataset.crs;
             // What the import lost, Define Projection can't recover in the copy either.
             ds.crs_incomplete = l.dataset.crs_incomplete;
+            ds.crs_block = l.dataset.crs_block.clone();
             for r in &l.selection {
                 if let Some(f) = l.dataset.features.row(*r) {
                     ds.push(f.geometry().cloned(), f.values().cloned().collect());
@@ -209,7 +210,7 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
 fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     let w = ps(p, "where").ok_or("where is required")?;
     let table = s.project.tables.get(i).ok_or("no such table")?;
-    let rows = rustgis_data::query::select(w, &table.dataset)?;
+    let rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
     let applied = rows.len();
     s.selection_intent = s.selection_intent.max(s.selection_epoch());
     let table = s.project.tables.get_mut(i).ok_or("no such table")?;
@@ -244,7 +245,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     let layer = s.map().layer(id).ok_or("no layer")?;
     let drawn = layer.drawn_rows(s.scale());
     // Split in place, so only the hidden matches get a list of their own.
-    let mut rows = rustgis_data::query::select(w, &layer.dataset)?;
+    let mut rows = rustgis_data::query::select_with_diagnostics(w, &layer.dataset)?;
     let mut hidden = Vec::new();
     rows.retain(|r| {
         let shown = drawn.get(*r).is_none_or(|d| *d);
@@ -549,6 +550,62 @@ pub(crate) fn warn_bounded(s: &mut Session, bounded: &[(String, usize)]) {
     ));
 }
 
+/// What an area selection (rectangle, polygon or radius) searched of the layers read in place it
+/// could select from (#4630): only the features read for the view, so a few or none selected could
+/// mean the rest weren't looked at. Emits one notice naming the partly-read layers with the way to
+/// search them all, matching Select By Attributes' plain-text notice (#4498); layers read whole or
+/// fully, and layers held back by a group, say nothing.
+fn say_streamed_searched(s: &mut Session) {
+    let scale = s.scale();
+    let partly: Vec<(String, u64, Option<u64>)> = s
+        .map_mut()
+        .selectable_layers(scale)
+        .filter_map(|l| {
+            let src = l.source.as_ref()?;
+            let read = l.dataset.features.len() as u64;
+            let total = src.exact_count();
+            let partial = match src.window() {
+                Some(w) if w.whole && w.kept == l.dataset.features.len() => false,
+                Some(_) => true,
+                None => total.is_none_or(|t| t > read),
+            };
+            partial.then(|| (l.name.clone(), read, total.filter(|t| *t > read)))
+        })
+        .collect();
+    let mut iter = partly.into_iter();
+    let Some(first) = iter.next() else { return };
+    let text = if iter.len() == 0 {
+        let (layer, read, total) = first;
+        match total {
+            Some(total) => NoticeText::format(
+                "{layer}: only {read} of its {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into()), ("total", total.to_string().into())],
+            ),
+            None => NoticeText::format(
+                "{layer}: {read} features read for the view were searched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into())],
+            ),
+        }
+    } else {
+        let count = 1 + iter.len();
+        let entries = std::iter::once(first)
+            .chain(iter)
+            .map(|(layer, read, total)| match total {
+                Some(total) => NoticeText::format(
+                    "{layer} ({read} of {total})",
+                    [("layer", layer.into()), ("read", read.to_string().into()), ("total", total.to_string().into())],
+                ),
+                None => NoticeText::format("{layer} ({read}, total unknown)", [("layer", layer.into()), ("read", read.to_string().into())]),
+            })
+            .collect();
+        NoticeText::format(
+            "{count} streamed layers were searched only in the part read for the view ({layers}): Load All Features (layer.loadAll) to search them all",
+            [("count", count.to_string().into()), ("layers", crate::listed_text(entries))],
+        )
+    };
+    s.notify_text(text, false);
+}
+
 /// The hit count describes the query, regardless of whether its rows are added or removed.
 fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResult {
     if m == Mode::New {
@@ -559,6 +616,7 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
         total += rows.len();
         set(s, id, rows, if m == Mode::New { Mode::Add } else { m });
     }
+    say_streamed_searched(s);
     Ok(json!({"selected": total}))
 }
 

@@ -16,6 +16,7 @@ use rustgis_tiles::template::{self, TileId};
 mod outline;
 mod water;
 
+pub(crate) use outline::Around;
 pub use outline::Outline;
 pub(crate) use water::{Glint, SHORE_PX, Water, paint_shore};
 
@@ -200,7 +201,7 @@ impl Ground {
         if map.projection != rustgis_map::Projection::WebMercator {
             return None;
         }
-        let exaggeration = if t.exaggeration.is_finite() { t.exaggeration.clamp(0.0, rustgis_map::view::MAX_EXAGGERATION) } else { 1.0 };
+        let exaggeration = rustgis_map::view::drawn_exaggeration(t.exaggeration);
         let heights = match &t.source {
             TerrainSource::Layer(name) => {
                 let raster = map.layer_by_name(name)?.raster.as_ref()?.data.clone()?;
@@ -538,6 +539,12 @@ pub fn raster_footprint(r: &Raster) -> Option<[f64; 4]> {
     let (xs, ys) = raster_corners(r)?;
     let b = [xs[0], ys[0], xs[3], ys[3]];
     (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3]).then_some(b)
+}
+
+/// Whether the box `e` (`[xmin, ymin, xmax, ymax]`, Web Mercator) lies off a DEM's `footprint`
+/// ([`raster_footprint`]), touching it at most: such a box reaches none of the DEM's heights.
+pub fn box_off_footprint(e: [f64; 4], footprint: [f64; 4]) -> bool {
+    e[2] <= footprint[0] || e[0] >= footprint[2] || e[3] <= footprint[1] || e[1] >= footprint[3]
 }
 
 /// The x and the y of a DEM's four corners in Web Mercator, each sorted; `None` when a corner

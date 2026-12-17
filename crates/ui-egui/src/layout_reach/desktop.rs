@@ -129,10 +129,51 @@ fn surfaces() -> Vec<Surface> {
         let surface = Surface::new(name, vec![("ui.tab", json!({"tab": tab.clone()}))], move |a, _| a.ui.tab == tab);
         all.push(if home { surface.bare() } else { surface.whole() });
     }
+    // View with terrain on and a block cut to a box: the Terrain button's menu (a block's controls), which
+    // the sample's flat map leaves disabled. Over elevation tiles, so no DEM layer is needed.
+    let terrain = json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "exaggeration": 2,
+        "block": {"extent": [-8412303, 692092, -8403954, 697691], "depth": 400}});
+    all.push(
+        Surface::new("ribbon View, terrain block", vec![("ui.tab", json!({"tab": "View"})), ("map.terrain", terrain)], |a, _| {
+            a.ui.tab == "View" && a.session.map().view.terrain.as_ref().is_some_and(|t| t.block.is_some())
+        })
+        .whole()
+        // The terrain command's own notice is not this surface's, but a refused command is: say it, then clear.
+        .then(|app, _| {
+            assert!(!app.session.notices.iter().any(|n| n.error), "the terrain surface's commands were refused");
+            app.session.notices.clear();
+        }),
+    );
     for pane in PANES {
         let commands = pane_command(pane).map(|id| vec![cities.clone(), (id, Value::Null)]).unwrap_or_default();
         all.push(Surface::new(format!("pane {pane:?}"), commands, move |a, _| a.ui.right == Some(pane)));
     }
+    all.push(Surface::new("error toast", vec![], |a, _| !a.map.toasts.is_empty()).then(|app, _| {
+        // Longer than History keeps, for its Copy whole message.
+        let context = "original workspace details ".repeat(100);
+        app.session.notify(format!("[error.memory-budget-exceeded] {TOAST}\n\n{context}"), true);
+    }));
+    all.push(
+        Surface::new("Messages, History tab", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::DiagnosticLog) && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::History)
+        })
+        .then(|app, _| app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History)),
+    );
+    all.push(
+        Surface::new("Messages, Needs attention tab with a missing source", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::DiagnosticLog)
+                && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention)
+                && rustgis_engine::attention::sources(&a.session.project).count() == 1
+        })
+        .then(|app, _| {
+            app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
+            let Some(layer) = app.session.map_mut().layers.first_mut() else { return };
+            let mut source = rustgis_engine::map::source::SourceLayer::default();
+            source.path = Some("missing.geojson".into());
+            source.error = Some("File is missing".into());
+            layer.source = Some(source);
+        }),
+    );
     for tab in ["general", "source", "display", "query", "time"] {
         let topic = crate::layerprops::Topic::parse(tab);
         all.push(Surface::new(
@@ -357,11 +398,17 @@ impl Window for Harness<'_> {
     }
 }
 
+/// The error the toast surface shows; its toast is kept while the check probes it.
+const TOAST: &str = "The output grid is too large.";
+
 /// The app's window, keeping what the check reads of each frame.
 fn harness() -> Harness<'static> {
     let mut h: Harness = egui_kittest::Harness::builder().with_size(SIZES[0]).with_step_dt(0.25).build_ui_state(
         |ui, app: &mut RustGisApp| {
             let ctx = ui.ctx().clone();
+            for toast in app.map.toasts.iter_mut().filter(|toast| toast.text == TOAST) {
+                toast.at = ctx.input(|i| i.time);
+            }
             app.logic(&ctx);
             app.ui(ui);
             if let Some(review) = ctx.data(|d| d.get_temp::<rustgis_engine::policy::Review>(Id::unique("connected_agent_approval_fixture")))

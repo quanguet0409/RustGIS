@@ -11,6 +11,85 @@ fn ds() -> Dataset {
 }
 
 #[test]
+fn coded_syntax_failures_have_readable_causes_and_keep_plain_api_text() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("'open", "unterminated quote", "The expression is missing a closing quote."),
+        ("\"name", "unterminated quote", "The expression is missing a closing quote."),
+        ("", "the expression is empty", "The expression is empty."),
+        ("#", "unexpected '#'", "The expression contains an unexpected character."),
+        ("!", "unexpected '!'", "The expression contains an unexpected character."),
+        ("@", "unexpected '@'", "The expression contains an unexpected character."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn grammar_failures_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("area(", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop >", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop > )", "expected a value, found ')'", "The expression needs a value here."),
+        ("(pop > 1", "missing ')'", "The expression is missing a closing parenthesis."),
+        ("(pop 1)", "missing ')'", "A closing parenthesis ')' is needed before the unexpected value or symbol."),
+        ("pop IN (1 2)", "expected ',' or ')', found 2", "Separate values with a comma or close the parentheses."),
+        ("pop IN 1", "expected '(' after IN, found 1", "Start the IN list with an opening parenthesis."),
+        ("pop IS 1", "expected NULL after IS", "Write NULL after IS or IS NOT."),
+        ("pop BETWEEN 1 OR 2", "expected AND after BETWEEN …", "Separate the BETWEEN bounds with AND."),
+        ("pop NOT = 1", "expected LIKE, IN or BETWEEN after NOT", "Write LIKE, IN or BETWEEN after NOT."),
+        ("CASE WHEN 1 END", "expected THEN, found 'END'", "The CASE expression is missing THEN."),
+        ("CASE 1 END", "expected WHEN, found 'END'", "The CASE expression is missing WHEN."),
+        ("CASE WHEN 1 THEN 2", "expected END, found the end of the expression", "The CASE expression is missing END."),
+        ("1 2", "unexpected 2", "The expression has an unexpected extra value, word or symbol."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+    for input in ["nope", "unknown(1)", "1e999", "area()", "pop + 'x'"] {
+        assert_eq!(parse_with_diagnostics(input, &data).map(|_| ()), parse(input, &data).map(|_| ()));
+    }
+    for input in ["pop > 1", "(pop)", "pop IN (1, 2)", "CASE WHEN pop > 1 THEN 2 ELSE 3 END"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+}
+
+#[test]
+fn malformed_number_literals_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for literal in ["1.2.3", ".", "..1"] {
+        let input = format!("pop > {literal}");
+        let detail = format!("bad number '{literal}'");
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!(
+            "A number in the expression is not written correctly. Use digits with at most one decimal point.\n\n{detail}"
+        ));
+        assert_eq!(parse(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_with_diagnostics(&input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(&input, &data).unwrap_err(), expected);
+    }
+    for input in ["pop > .5", "pop > 1.", "pop > 1.2e+3", "pop > 9007199254740993"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+    for input in ["9223372036854775809", "9007199254740993.0", "2.99999999999999999", "1e999", "absent_field"] {
+        let plain = parse(input, &data).unwrap_err();
+        assert_eq!(crate::error::ErrorCode::from_message(&plain), None);
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), plain);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), plain);
+    }
+    let too_long = "1".repeat(MAX_LEN + 1);
+    assert_eq!(parse_with_diagnostics(&too_long, &data).unwrap_err(), "the expression is too long");
+}
+
+#[test]
 fn clauses() {
     let d = ds();
     assert_eq!(select("pop > 300000", &d).unwrap(), vec![0, 1]);
@@ -217,7 +296,7 @@ fn errors_name_what_is_wrong() {
     assert_eq!(err("round()"), "round takes 1 to 2 arguments");
     assert_eq!(err("pi(1)"), "pi takes 0 arguments");
     assert_eq!(err("abs(1, 2)"), "abs takes 1 argument");
-    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end");
+    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end of the expression");
     assert!(parse(&format!("max({})", vec!["1"; 40].join(",")), &d).is_err());
     assert!(parse("1 < 2 < 3", &d).is_err());
 }

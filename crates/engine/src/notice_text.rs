@@ -4,6 +4,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeText {
     Plain(String),
+    SourceAttention(Box<Self>),
     Format { key: &'static str, args: Vec<(&'static str, NoticeText)> },
 }
 
@@ -98,6 +99,7 @@ impl NoticeText {
     pub(crate) fn render(&self, format: &impl Fn(&str, &[(&str, &str)]) -> String) -> String {
         match self {
             Self::Plain(text) => text.clone(),
+            Self::SourceAttention(text) => text.render(format),
             Self::Format { key, args } => {
                 let rendered: Vec<_> = args.iter().map(|(name, value)| (*name, value.render(format))).collect();
                 let args: Vec<_> = rendered.iter().map(|(name, value)| (*name, value.as_str())).collect();
@@ -136,10 +138,70 @@ impl NoticeText {
     pub(crate) fn redacted(self) -> Self {
         match self {
             Self::Plain(text) => Self::Plain(crate::Session::redacted(&text).into_string()),
+            Self::SourceAttention(text) => Self::SourceAttention(Box::new(text.redacted())),
             Self::Format { key, args } => {
                 Self::Format { key, args: args.into_iter().map(|(name, value)| (name, value.redacted())).collect() }
             }
         }
+    }
+}
+
+/// Count failures by their explicit attempt code; mixed batches never inherit one cause.
+#[derive(Default)]
+pub(crate) struct SourceFailures {
+    groups: Vec<(Option<rustgis_data::error::ErrorCode>, usize, Vec<NoticeText>)>,
+}
+impl SourceFailures {
+    pub(crate) fn push(&mut self, error: &str, context: String) {
+        use rustgis_data::error::ErrorCode;
+        let code = ErrorCode::from_message(error);
+        let detail = code.and_then(|code| error.strip_prefix(&format!("[{}] ", code.spec().id))).unwrap_or(error);
+        let i = self.groups.iter().position(|g| g.0 == code).unwrap_or_else(|| {
+            self.groups.push((code, 0, Vec::new()));
+            self.groups.len() - 1
+        });
+        if let Some((_, count, details)) = self.groups.get_mut(i) {
+            *count += 1;
+            if details.len() < LIST_NAMED {
+                details.push(NoticeText::format("{context}: {error}", [("context", context.into()), ("error", detail.to_string().into())]));
+            }
+        }
+    }
+    pub(crate) fn notices(self, linked: bool) -> impl Iterator<Item = NoticeText> {
+        self.notices_for(linked, false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn notices_after_login_change(self) -> impl Iterator<Item = NoticeText> {
+        self.notices_for(false, true)
+    }
+    fn notices_for(self, linked: bool, login_changed: bool) -> impl Iterator<Item = NoticeText> {
+        self.groups.into_iter().filter_map(move |(code, count, details)| {
+            let message = NoticeText::source_errors(count, details, if linked { count } else { 0 })?;
+            Some(match code {
+                Some(code) => {
+                    use rustgis_data::error::ErrorCode;
+                    let reason = match code {
+                        ErrorCode::FileNotFound => "The source file could not be found.",
+                        ErrorCode::PermissionDenied => "Access to the source was denied.",
+                        ErrorCode::SourceAccessDenied if login_changed => "An earlier database sign-in failed. The newer sign-in has not been tried on these layers. Choose Log In on the connection or layer to retry.",
+                        ErrorCode::SourceAccessDenied => "The database sign-in failed. Choose Log In on the connection or layer to retry.",
+                        _ => code.spec().meaning,
+                    };
+                    let key = match (count, linked) {
+                        (1, true) => "{count} linked layer could not be read. {reason}",
+                        (_, true) => "{count} linked layers could not be read. {reason}",
+                        (1, false) => "{count} layer could not be read. {reason}",
+                        (_, false) => "{count} layers could not be read. {reason}",
+                    };
+                    let summary = NoticeText::format(key, [("count", count.to_string().into()), ("reason", NoticeText::term(reason))]);
+                    NoticeText::format(
+                        "{code} {summary}\n\n{details}",
+                        [("code", format!("[{}]", code.spec().id).into()), ("summary", summary), ("details", message)],
+                    )
+                }
+                None => message,
+            })
+        })
     }
 }
 

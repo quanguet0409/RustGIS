@@ -71,7 +71,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run_command",
-            description: "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Project edits are undoable. For edit.addPoint, newLayer:true creates a new Points layer regardless of selection (omit layer). Source publication and other external file writes cannot be undone. Commands that read or write files, use the network or replace the project ask the user first. A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess.",
+            description: "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Project edits are undoable. Use project.needsAttention to find what needs attention in the project (missing or unreadable layer sources), with what to do and the actions that fix it. For edit.addPoint, newLayer:true creates a new Points layer regardless of selection (omit layer). Source publication and other external file writes cannot be undone. Commands that read or write files, use the network or replace the project ask the user first. A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1397,7 +1397,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     } else {
         Box::new(0..ds.features.len())
     };
-    let filter = str_arg(a, "where").filter(|w| !w.is_empty()).map(|w| query::parse(&w, ds)).transpose()?;
+    let filter = str_arg(a, "where").filter(|w| !w.is_empty()).map(|w| query::parse_with_diagnostics(&w, ds)).transpose()?;
     let mut expressions = Vec::new();
     if let Some(v) = a.get("expressions").filter(|v| !v.is_null()) {
         let items = v.as_array().ok_or("expressions must be an array of named expressions")?;
@@ -1410,7 +1410,9 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                 return Err(format!("duplicate expression name '{alias}'"));
             }
             let text = item["expression"].as_str().ok_or_else(|| format!("expression '{alias}' must be a string"))?;
-            let expr = query::parse(text, ds).map_err(|error| format!("cannot parse expression '{alias}' ({error})"))?;
+            let expr = query::parse_with_diagnostics(text, ds).map_err(|error| {
+                rustgis_engine::data::error::ErrorCode::with_context(&error, format!("cannot parse expression '{alias}'"))
+            })?;
             expressions.push((alias, expr));
         }
     }

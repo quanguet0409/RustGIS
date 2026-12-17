@@ -7,7 +7,7 @@ use rustgis_engine::Session;
 use serde_json::json;
 
 /// The map-local item whose linked file is being repaired.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Layer(u32),
     Tiles(usize),
@@ -116,7 +116,10 @@ impl Form {
                 self.tables.clear();
                 if result["count"].as_u64().is_some_and(|n| n > 1) {
                     self.tables = result["layers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
-                    if !self.tables.contains(&self.table) {
+                    // A geodatabase past its table limit lists the first 512 only; the saved
+                    // table may be one it left out, which is still read by its name (#4585).
+                    let left_out = result["leftOut"].as_u64().is_some_and(|n| n > 0);
+                    if !self.tables.contains(&self.table) && !left_out {
                         self.table.clear();
                     }
                 }
@@ -142,8 +145,59 @@ fn gone(app: &RustGisApp, f: &Form) -> bool {
         }
 }
 
+/// Sets the chosen replacement on the repair form, or keeps it for the frame's local form while
+/// the dialog is drawn (a synchronous test picker answers while the form is taken out). A stale
+/// answer for a closed or replaced form is dropped with a notice.
+#[cfg(not(target_arch = "wasm32"))]
+fn repair_path_picked(
+    app: &mut RustGisApp,
+    picked: Option<String>,
+    slot: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    opened: u64,
+    owner: &crate::dialogs::MapOwner,
+    target: Target,
+    saved: &str,
+) -> Result<serde_json::Value, String> {
+    let Some(path) = picked else { return Ok(serde_json::Value::Null) };
+    let open = app.dialogs.open == Some("repairSource") && app.dialogs.opened == opened;
+    let matched =
+        app.dialogs.repair.as_ref().is_some_and(|form| open && form.owner == *owner && form.target == target && form.saved == saved);
+    if matched {
+        if let Some(form) = app.dialogs.repair.as_mut() {
+            form.path = path;
+            form.reset_listing();
+        }
+    } else if app.dialogs.repair.is_none() && open {
+        // The form is taken out of the app while this frame draws it (sync test picker).
+        *slot.borrow_mut() = Some(path);
+    } else {
+        crate::stale_pick(app, crate::tl!("the repair dialog"));
+    }
+    Ok(serde_json::Value::Null)
+}
+
+/// Opens the replacement file or folder picker for the repair form.
+#[cfg(not(target_arch = "wasm32"))]
+fn choose_repair_path(
+    app: &mut RustGisApp,
+    folder: bool,
+    slot: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    opened: u64,
+    owner: &crate::dialogs::MapOwner,
+    target: Target,
+    saved: &str,
+) {
+    let slot = slot.clone();
+    let owner = owner.clone();
+    let saved = saved.to_string();
+    let then = move |app: &mut RustGisApp, picked: Option<String>| repair_path_picked(app, picked, &slot, opened, &owner, target, &saved);
+    let _ = if folder { app.ask_folder(None, then) } else { app.ask_open_file(None, &[], Some(tl!("Data")), then) };
+}
+
 /// Shows the captured source and runs the appropriate undoable repair command.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let opened = app.dialogs.opened;
     let Some(f) = app.dialogs.repair.take() else {
         app.dialogs.open = None;
         return;
@@ -191,18 +245,21 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.separator();
                 let replacement_label = ui.label(tl!("Replacement"));
                 ui.add(egui::TextEdit::singleline(&mut f.path).desired_width(f32::INFINITY)).labelled_by(replacement_label.id);
+                let picked = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+                let owner = f.owner.clone();
+                let target = f.target;
+                let saved = f.saved.clone();
                 ui.horizontal(|ui| {
-                    if ui.button(tl!("Choose File…")).clicked()
-                        && let Some(path) = crate::dialogs::pick_open(&[], tl!("Data"))
-                    {
-                        f.path = path;
+                    if ui.button(tl!("Choose File…")).clicked() {
+                        choose_repair_path(app, false, &picked, opened, &owner, target, &saved);
                     }
-                    if ui.button(tl!("Choose Folder…")).clicked()
-                        && let Some(path) = crate::dialogs::pick_folder()
-                    {
-                        f.path = path;
+                    if ui.button(tl!("Choose Folder…")).clicked() {
+                        choose_repair_path(app, true, &picked, opened, &owner, target, &saved);
                     }
                 });
+                if let Some(path) = picked.borrow_mut().take() {
+                    f.path = path;
+                }
                 f.reset_listing();
                 f.poll_listing();
                 if matches!(f.target, Target::Layer(_)) {
@@ -364,6 +421,15 @@ mod tests {
         assert!(f.table.is_empty(), "only a discovered list can invalidate the saved table");
         assert!(!f.can_repair());
         f.table = "towns".into();
+        assert!(f.can_repair());
+
+        // A geodatabase that left tables out of its listing keeps a saved table it doesn't list,
+        // as one past its limit is still read by name (#4585).
+        f.table = "t600".into();
+        let slot = pending(&mut f);
+        *slot.lock().unwrap() = Some(Ok(json!({"count": 512, "layers": ["t000", "t001"], "leftOut": 89})));
+        f.poll_listing();
+        assert_eq!(f.table, "t600");
         assert!(f.can_repair());
     }
 

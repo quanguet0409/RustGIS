@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::ps;
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Project, Session, Tool};
+use rustgis_data::error::ErrorCode;
 
 pub fn commands() -> Vec<C> {
     vec![
@@ -34,6 +35,9 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
+        C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details: {errorCode, path, error}, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources). kind is the row's stable identity ("source-unreadable"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. details.errorCode is the cause's error code (see rustgis-cli explain), null when the error has none; details.path is the source path; details.error is the reader's message, null when the error code already says it. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+        ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
         // the project, so none of these changes the project or takes an undo step.
@@ -48,6 +52,11 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
+/// `project.needsAttention` is cheap on the UI thread: it inspects layer metadata and does no I/O.
+fn needs_attention(s: &mut Session, _: &Value) -> CmdResult {
+    Ok(Value::Array(crate::attention::sources(&s.project).map(|source| source.row()).collect()))
+}
+
 /// `project.log`: the log's entries that match, newest last.
 fn log(s: &mut Session, p: &Value) -> CmdResult {
     // Milliseconds as a whole number or not (1.7e12), never below 0.
@@ -58,17 +67,20 @@ fn log(s: &mut Session, p: &Value) -> CmdResult {
                 .as_f64()
                 .filter(|n| n.is_finite() && *n >= 0.0)
                 .map(|n| Some(n as u64))
-                .ok_or_else(|| format!("{k} must be a number, 0 or more")),
+                .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be a number, 0 or more"))),
         }
     };
     let (since, until) = (num("since")?, num("until")?);
     let command = match p.get("command") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_str().ok_or("command must be a command id, or the start of one")?.trim()).filter(|c| !c.is_empty()),
+        Some(v) => {
+            Some(v.as_str().ok_or_else(|| ErrorCode::InvalidParameter.message("command must be a command id, or the start of one"))?.trim())
+                .filter(|c| !c.is_empty())
+        }
     };
     let failed = match p.get("failed") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_bool().ok_or("failed must be true or false")?),
+        Some(v) => Some(v.as_bool().ok_or_else(|| ErrorCode::InvalidParameter.message("failed must be true or false"))?),
     };
     // At most a thousand (some 4 MB at the most), so one answer can't fill an assistant's
     // context or a script's memory; `count` still says how many match.
@@ -76,7 +88,7 @@ fn log(s: &mut Session, p: &Value) -> CmdResult {
         None | Some(Value::Null) => 100,
         Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n >= 1.0 && n.fract() == 0.0) {
             Some(n) => n.min(1_000.0) as usize,
-            None => return Err("limit must be a whole number, 1 or more".into()),
+            None => return Err(ErrorCode::InvalidParameter.message("limit must be a whole number, 1 or more")),
         },
     };
     let keep = |e: &crate::project_log::LogEntry| {
@@ -92,7 +104,7 @@ fn log(s: &mut Session, p: &Value) -> CmdResult {
 /// `project.exportLog`: the log written out, as CSV (one row an entry, the parameters as a JSON
 /// column) or JSON Lines (one entry a line).
 fn export_log(s: &mut Session, p: &Value) -> CmdResult {
-    let path = PathBuf::from(ps(p, "path").ok_or("path is required")?);
+    let path = PathBuf::from(ps(p, "path").ok_or_else(|| super::required_parameter(p, "path", "path is required"))?);
     let kind = |f: &str| match f {
         "csv" => Some("csv"),
         "jsonl" | "ndjson" => Some("jsonl"),
@@ -101,24 +113,25 @@ fn export_log(s: &mut Session, p: &Value) -> CmdResult {
     // The path's extension, when it has one, is the format's whatever `format` says: the log
     // never goes over a project, a JSON document or any other kind of file.
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    let by_ext =
-        match ext.as_deref() {
-            None => None,
-            Some(e) => Some(kind(e).ok_or_else(|| {
-                format!("the log is written to a .csv or .jsonl file, not a .{e} one (JSON Lines isn't one JSON document)")
-            })?),
-        };
+    let by_ext = match ext.as_deref() {
+        None => None,
+        Some(e) => Some(kind(e).ok_or_else(|| {
+            ErrorCode::InvalidParameter
+                .message(format!("the log is written to a .csv or .jsonl file, not a .{e} one (JSON Lines isn't one JSON document)"))
+        })?),
+    };
     let asked = ps(p, "format").map(str::to_ascii_lowercase);
     let format = match (asked.as_deref(), by_ext) {
         (Some(f), by_ext) => {
-            let f = kind(f).ok_or("format is csv or jsonl")?;
+            let f = kind(f).ok_or_else(|| ErrorCode::InvalidParameter.message("format is csv or jsonl"))?;
             if by_ext.is_some_and(|e| e != f) {
-                return Err(format!("format {f} doesn't match the path's .{}", ext.as_deref().unwrap_or_default()));
+                return Err(ErrorCode::InvalidParameter
+                    .message(format!("format {f} doesn't match the path's .{}", ext.as_deref().unwrap_or_default())));
             }
             f
         }
         (None, Some(e)) => e,
-        (None, None) => return Err("give a .csv or .jsonl path, or a format (csv or jsonl)".into()),
+        (None, None) => return Err(ErrorCode::InvalidParameter.message("give a .csv or .jsonl path, or a format (csv or jsonl)")),
     };
     // Written entry by entry, so a long log isn't held as text first; a failure part way leaves
     // an existing file as it was.
@@ -129,12 +142,13 @@ fn export_log(s: &mut Session, p: &Value) -> CmdResult {
     let answer = |path: &str| json!({"path": path, "entries": n, "format": format});
     if s.downloads_files() {
         return super::exports::download_command(s, "project.exportLog", p, |s, out| {
-            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| format!("{}: {e}", out.path)))?;
+            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| super::exports::io_error(&e, out.path)))?;
             let path = out.path;
             Ok(super::exports::Made { done: Some(said(path)), ..super::exports::Made::new(bytes, answer(path)) })
         });
     }
-    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv")).map_err(|e| format!("{}: {e}", path.display()))?;
+    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv"))
+        .map_err(|e: std::io::Error| super::exports::io_error(&e, path.display()))?;
     let path = path.display().to_string();
     s.notify_written(said(&path));
     Ok(answer(&path))
@@ -151,7 +165,7 @@ fn clear_log(s: &mut Session, _: &Value) -> CmdResult {
 fn log_commands(s: &mut Session, p: &Value) -> CmdResult {
     let on = match p.get("on") {
         None | Some(Value::Null) => !s.log.on(),
-        Some(v) => v.as_bool().ok_or("on must be true or false")?,
+        Some(v) => v.as_bool().ok_or_else(|| ErrorCode::InvalidParameter.message("on must be true or false"))?,
     };
     s.log.set_on(on);
     Ok(json!({"on": on}))
@@ -297,7 +311,7 @@ pub(super) fn off_dem(extent: Option<[f64; 4]>, dem: Option<&(String, Option<[f6
         (None, None) => Some(format!("no box fits inside '{n}'s extent on the map: give the block an extent [xmin, ymin, xmax, ymax]")),
         (_, Some(e)) => {
             let d = (*footprint)?;
-            (e[2] <= d[0] || e[0] >= d[2] || e[3] <= d[1] || e[1] >= d[3]).then(|| {
+            rustgis_render::terrain::box_off_footprint(e, d).then(|| {
                 format!(
                     "the block's box doesn't overlap '{n}', whose footprint spans [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres",
                     d[0], d[1], d[2], d[3]
@@ -430,12 +444,36 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (deferred_point_clouds, deferred_databases) = {
+    let (in_steps, mut unread_rasters) = {
+        // Counted with the rasters the project's read couldn't read, for one notice (said below).
+        let mut unread = std::mem::take(&mut p.unread_rasters);
+        // A task's, a notebook's, a script's or a plugin's next step, or an agent's next call (the
+        // Assistant's, an MCP client's), may read its rasters, and no frame lands them before it:
+        // read here, waited for, as before #4383. Only the user's own open shows first.
+        let in_steps = s.task_running || s.notebook_running || s.steps_running > 0 || !s.policy_user();
+        if defer_point_clouds(s) && in_steps {
+            for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if raster_needs_open(layer)
+                    && let Some(rl) = layer.raster.as_mut()
+                    && let Err(e) = rl.reload()
+                {
+                    log::warn!("{}: {e}", layer.name);
+                    if !rl.reads_off_window() {
+                        unread.add(1, &layer.name);
+                    }
+                }
+            }
+        }
+        (in_steps, unread)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
         let layers = || p.maps.iter().flat_map(|map| &map.layers);
         let defers = defer_point_clouds(s);
         let clouds = defers && layers().any(point_cloud_needs_open);
         let databases = defers && layers().any(database_needs_open);
-        if clouds || databases {
+        let rasters = defers && !in_steps && layers().any(raster_needs_open);
+        if clouds || databases || rasters {
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
@@ -443,9 +481,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 return Err(error);
             }
             let still = s.replacement_still();
-            (clouds.then(|| still.clone()), databases.then_some(still))
+            (clouds.then(|| still.clone()), databases.then(|| still.clone()), rasters.then_some(still))
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
     s.exchange = None;
@@ -494,6 +532,35 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
+    // Its plain raster files, read whole, start now under its own generation, so the window
+    // shows the project before they are read and they land as it draws, with the status row's
+    // Cancel (#4383). The others were read with the project, as before (`defers_at_open`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(still) = deferred_rasters {
+        rustgis_data::source::remote::with_captured_still(Some(still), || {
+            for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if !raster_needs_open(layer) {
+                    continue;
+                }
+                let Some(rl) = layer.raster.as_mut() else { continue };
+                // The session log lists the files the open read; these are read after it, on a
+                // thread of their own, so it names each and says so rather than leave it out.
+                if let Some(path) = &rl.path {
+                    rustgis_data::provenance::incomplete(std::path::Path::new(path), "read after the project showed: not listed");
+                }
+                if let Err(e) = rl.begin_reload() {
+                    log::warn!("{}: {e}", layer.name);
+                    if !rl.reads_off_window() {
+                        unread_rasters.add(1, &layer.name);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(notice) = unread_rasters.raster_read_warning() {
+        s.say_read(notice);
+    }
     s.active_layer = s.map().layers.first().map(|l| l.id);
     s.table_layer = None;
     s.table_standalone = None;
@@ -531,6 +598,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
     say_conversion_fallbacks(s);
+    clamp_opened_terrain_exaggeration(s, 0..s.project.maps.len());
     drop_invalid_terrain_blocks(s);
     if report_views {
         say_terrain_blocks(s);
@@ -546,6 +614,41 @@ fn say_project_read_notices(s: &mut Session) {
         s.say_read(notice);
     }
     s.say_unread_styles();
+}
+
+/// A terrain saved with an exaggeration outside what it takes (a hand edit, a script) in the
+/// project's maps `range` is drawn at the nearest limit, and the map holds what is drawn, so the
+/// exports agree with the picture (#4561): as a project opens ([`reset`]) and as maps are imported
+/// (`map.import`). Said as `map.terrain` says it, but as a loss (`changed.repaired`: the file's value is replaced, which `--strict`, Python and MCP see), and once, counted, for several maps. The field
+/// bring-back reads a package's layers only, not its map's terrain.
+pub(crate) fn clamp_opened_terrain_exaggeration(s: &mut Session, range: std::ops::Range<usize>) {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::view::{MAX_EXAGGERATION, drawn_exaggeration};
+    let mut clamped: Vec<(String, f64, f64)> = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let Some(t) = m.view.terrain.as_mut() else { continue };
+        let drawn = drawn_exaggeration(t.exaggeration);
+        if t.exaggeration.is_finite() && t.exaggeration != drawn {
+            clamped.push((m.name.clone(), t.exaggeration, drawn));
+        }
+        // A value that is no number is set to 1, as the terrain draws it, without a word: the
+        // project text can't hold one (serde_json refuses 1e400), so no file reaches this.
+        t.exaggeration = drawn;
+    }
+    match clamped.as_slice() {
+        [] => {}
+        [(_, asked, drawn)] => s.notify_loss(LossCode::ChangedRepaired, super::view::exaggeration_clamped(*asked, *drawn)),
+        _ => {
+            let maps = NoticeText::list_capped(clamped.iter().map(|(map, asked, _)| format!("{map} ({asked})").into()).collect());
+            s.notify_loss(
+                LossCode::ChangedRepaired,
+                NoticeText::format(
+                    "Terrain: {count} maps have an exaggeration outside 0 to {max}, so each is drawn at the nearest limit: {maps}",
+                    [("count", clamped.len().to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("maps", maps)],
+                ),
+            );
+        }
+    }
 }
 
 fn drop_invalid_terrain_blocks(s: &mut Session) {
@@ -844,6 +947,13 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
+/// A saved raster a window reads off the frame once its project is in: one repair left unread
+/// ([`crate::project::raster_needs_read`]) and not failed already (its folder unknown).
+#[cfg(not(target_arch = "wasm32"))]
+fn raster_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|rl| crate::project::raster_needs_read(rl) && rl.error.is_none())
+}
+
 /// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
@@ -883,9 +993,19 @@ struct OpenPlace {
 
 impl OpenPlace {
     fn of(path: &std::path::Path) -> Result<Self, String> {
-        // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data (#4159).
+        // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data
+        // (#4159): on the desktop, Add Data opens it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(what) =
+            path.extension().and_then(|e| e.to_str()).and_then(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()))
+        {
+            return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!(
+                "{}: {what}: it isn't a RustGIS project; add it with Add Data (layer.addData), which unpacks it and adds the data it holds",
+                path.display()
+            )));
+        }
         if let Some(refused) = rustgis_data::formats::package_refusal(path) {
-            return Err(format!("{}: {refused}", path.display()));
+            return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", path.display())));
         }
         // A field package opens as a package does, from where it is unpacked.
         let is_field = super::field::is_field_package(&path.to_string_lossy());
@@ -1175,7 +1295,7 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
 fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
     let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
     let path = project_path(path)?;
-    let destination = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let destination = std::path::absolute(&path).map_err(|error| super::exports::io_error(&error, path.display()))?;
     let construction_notes = s.construction_output_notes()?;
     let mut project = s.project.clone();
     // The file holds the name Save As gives the project; the project takes it once written.
@@ -1271,7 +1391,7 @@ pub(crate) fn save_as_work(s: &Session, p: &Value) -> Result<super::exports::Wor
 
 /// `path` as the project file a save writes (`.rgis` added when it has no extension), refused
 /// when it names another kind of file.
-pub(crate) fn project_path(path: PathBuf) -> Result<PathBuf, String> {
+pub fn project_path(path: PathBuf) -> Result<PathBuf, String> {
     let path = if path.extension().is_none() { path.with_extension(crate::project::EXTENSION) } else { path };
     if !crate::project::is_project_file(&path.to_string_lossy()) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -1384,9 +1504,13 @@ fn coordinate_system(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Null) => None,
         Some(Value::String(t)) if t.trim().is_empty() => None,
         Some(Value::String(t)) => {
-            Some(rustgis_data::raster::Crs::parse(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
+            Some(rustgis_data::raster::Crs::parse_coded(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
         }
-        Some(_) => return Err("crs is a coordinate system's code, WKT or PROJ string, or null".into()),
+        Some(_) => {
+            return Err(
+                rustgis_data::error::ErrorCode::InvalidParameter.message("crs is a coordinate system's code, WKT or PROJ string, or null")
+            );
+        }
     };
     let from_first = match from_first {
         None => s.project.crs_from_first_layer,
@@ -1432,9 +1556,10 @@ const ADDS_DATA: &[&str] = &["map.import", "layer.paste", "offline.open"];
 /// `None`, and nothing is looked at. A tool's output isn't a layer added: a raster made from one
 /// whose system was assumed would name WGS 84 as if it had been given. Undo and Redo change
 /// nothing (they are views of history), and a project opened or started brings its own setting.
-/// A raster added with its pixels still to come (read in place, or from a server) says no system
-/// until they land: [`take_first_layer_system`] keeps it waiting, and any later step that changes
-/// the project, not only one adding data, looks at those waiting.
+/// A raster added with its pixels still to come (read in place, or from a server) gives none until
+/// they land, unless it is drawn meanwhile from a header that says its system (a large GeoTIFF
+/// file's): [`take_first_layer_system`] keeps it waiting, and any later step that changes the
+/// project, not only one adding data, looks at those waiting.
 ///
 /// [`Project::crs_from_first_layer`]: crate::project::Project::crs_from_first_layer
 pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Option<FirstLayerWatch> {
@@ -1475,7 +1600,8 @@ pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs>
 /// After a step: the project takes the coordinate system of the first layer it added that has
 /// one, in the maps' order, and says so ([`first_layer_watch`]). Each layer is looked at once, by
 /// the innermost step that added it, so a step around it (a script and its lines) doesn't take it
-/// again; rasters whose pixels are still to come wait. What was looked at is kept with the project
+/// again; a raster whose pixels are still to come waits for them, unless the header it is drawn
+/// from already says its system. What was looked at is kept with the project
 /// ([`crate::project::FirstLayerSeen`]), so Undo and a rolled-back command restore it.
 pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, adds_data }: &FirstLayerWatch) {
     if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
@@ -1489,13 +1615,14 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
         if !candidate || p.first_layer.considered.contains(&id) {
             continue;
         }
-        if l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
+        let system = layer_system(l);
+        if system.is_none() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
             waiting.push(id);
             continue;
         }
         p.first_layer.considered.insert(id);
         if found.is_none() {
-            found = layer_system(l).map(|crs| (crs, l.name.clone()));
+            found = system.map(|crs| (crs, l.name.clone()));
         }
     }
     // Waiting: those still to come, and only layers still in the project (Undo restores the list
@@ -1540,7 +1667,7 @@ fn set_tool(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if matches!(t, Tool::EditVertices | Tool::CutPolygon | Tool::Reshape) && !s.map().editing.settings.enabled {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     if t == Tool::RotatedBox {
         crate::box_edit::check_tool(s, s.layer_id(&Value::Null)?)?;
@@ -1753,7 +1880,10 @@ fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, Stri
     let s = &context;
     match super::ps(p, "path") {
         Some(x) => Ok(PathBuf::from(x)),
-        None => s.path.clone().ok_or_else(|| "this project hasn't been saved yet; use Save As (project.saveAs with a path)".into()),
+        None => s.path.clone().ok_or_else(|| {
+            rustgis_data::error::ErrorCode::ProjectPathRequired
+                .message("this project hasn't been saved yet; use Save As (project.saveAs with a path)")
+        }),
     }
 }
 /// Binds the full exported project and the same implicit destination used by Save.

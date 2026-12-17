@@ -254,18 +254,18 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   supplies the reference coverage; its map filters do not narrow that reference set.
   A layer held in a projected system is checked in its own coordinates, as the analysis tools
   work in it. The dangle tolerance (`toleranceM`, 1 m by default) is measured flat there in its
-  unit, an overlap or gap counts from a square metre of it, and a covering layer is converted
-  into it, with a notice when its long edges, taken straight there, run more than a metre from
-  where a check in longitude/latitude takes them. A rule whose covering layer that system can't
-  hold is checked in longitude/latitude instead, and says so. A layer in Web Mercator, another
-  world projection or a geographic system is checked in longitude/latitude, its dangle tolerance
-  on the ground; there, a feature with a place that can't be given in longitude/latitude (one
-  far past where its layer's own system reaches) is left out of the check, and a notice names
-  the rules and counts them. An error at a place that can't be given in longitude/latitude is
-  listed with its features but has no place for the Error Inspector to zoom to (in
-  `topology.validate`'s answer, `located` is false and `lon` and `lat` are null), and a notice
-  counts them. A rule that left a feature out is said to be checked incompletely, since its
-  neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
+  unit, an overlap or gap counts from a square metre and a millimetre across, and a covering
+  layer is converted into it, with a notice when its long edges, taken straight there, run more
+  than a metre from where a check in longitude/latitude takes them. A rule whose covering layer
+  that system can't hold is checked in longitude/latitude instead, and says so. A layer in Web
+  Mercator, another world projection or a geographic system is checked in longitude/latitude, its
+  dangle tolerance on the ground; there, a feature with a place that can't be given in
+  longitude/latitude (one far past where its layer's own system reaches) is left out of the check,
+  and a notice names the rules and counts them. An error at a place that can't be given in
+  longitude/latitude is listed with its features but has no place for the Error Inspector to
+  zoom to (in `topology.validate`'s answer, `located` is false and `lon` and `lat` are null),
+  and a notice counts them. A rule that left a feature out is said to be checked incompletely,
+  since its neighbours' issues there (a gap where it lay, a dangle where it joined) may not be real.
   On the desktop the check runs in the background, so the map stays in use: the status bar
   shows **Error Inspector** with its progress and **Cancel**, and a check that can be cancelled
   takes any amount of work (a gaps rule first joins all its polygons in one step, which
@@ -273,9 +273,13 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   so: run Validate again. Headless script, assistant and command-line calls check on their
   caller's thread; when they cannot be cancelled, they stop after a fixed amount of work,
   saying which rules weren't checked completely (a gaps rule's join has no such limit).
-  A desktop window requires the background queue instead of running the check inline. A line or
-  ring too complex to check for self-intersections within the limit is listed at its first point,
-  to be looked at, and its rule is said to be incomplete.
+  A desktop window requires the background queue instead of running the check inline.
+  In longitude/latitude, a gaps rule first splits its polygons' long edges so they keep to their
+  longitude/latitude lines, up to 8 million splits for the layer, on the desktop as in a script.
+  A layer that needs more stops there without looking for gaps, and its notice says so: no gaps
+  listed then doesn't mean there are none. Filter or clip the layer to fewer or smaller polygons
+  and run Validate again. A line or ring too complex to check for self-intersections within the
+  limit is listed at its first point, to be looked at, and its rule is said to be incomplete.
   Beyond 85.05° they follow the geometry tools (see
   [Geoprocessing tools](analysis.md#geoprocessing-tools), **Near the poles**).
 - **Status**: features added, changed and deleted per layer since the last save.

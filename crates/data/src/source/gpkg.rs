@@ -15,12 +15,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 mod add;
+mod coverage;
 pub mod edit;
 
 pub use crate::io::{GpkgMode, GpkgTable, GpkgWritten};
 
 /// Rows fetched by id per query.
 const CHUNK: usize = 500;
+
+const RTREE_OVERLAPS: &str = "maxx >= ?1 AND minx <= ?2 AND maxy >= ?3 AND miny <= ?4";
 
 /// What a view read through the R-tree fetches a table's rows by, so they come in the order a
 /// scan of the table gives them.
@@ -44,6 +47,8 @@ pub struct GpkgSource {
     pk: Option<String>,
     row_order: RowOrder,
     rtree: Option<String>,
+    /// Native bounds for an index on a single integer key, with a usable table order.
+    complete_bounds: Option<Extent>,
     reproject: Reproject,
     /// A copy written for a file opened from memory, removed when the source is dropped.
     temp: Option<tempfile::NamedTempFile>,
@@ -57,12 +62,17 @@ pub struct GpkgSource {
     /// The guard it was opened under, checked again as a traversal opens the file
     /// ([`crate::open_guard::Kept`]).
     guard: crate::open_guard::Kept,
+    /// What the last complete read proved of the index, kept until the file changes.
+    coverage: Mutex<Option<coverage::Coverage>>,
 }
 
 impl Drop for GpkgSource {
     fn drop(&mut self) {
         // Closed first: Windows can't remove a file SQLite still holds open.
         if let Ok(c) = self.conn.get_mut() {
+            drop(c.take());
+        }
+        if let Ok(c) = self.coverage.get_mut() {
             drop(c.take());
         }
     }
@@ -349,6 +359,7 @@ impl GpkgSource {
 
         // Columns: the primary key, the geometry and the attribute fields.
         let mut pk = None;
+        let mut key_columns = 0usize;
         let mut fields = Vec::new();
         // The columns with no field type (BLOB), which reading leaves out.
         let mut left_out = Vec::new();
@@ -359,6 +370,7 @@ impl GpkgSource {
                 .map_err(err)?;
             for c in cols.filter_map(std::result::Result::ok) {
                 let (name, decl, is_pk) = c;
+                key_columns += usize::from(is_pk > 0);
                 if name.eq_ignore_ascii_case(&geom) {
                     continue;
                 }
@@ -394,6 +406,13 @@ impl GpkgSource {
                 Ok(Extent::new(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .ok()
+        });
+        let complete_bounds = native.filter(|e| {
+            [e.min_x, e.min_y, e.max_x, e.max_y].into_iter().all(f64::is_finite)
+                && !e.is_empty()
+                && key_columns == 1
+                && !matches!(row_order, RowOrder::Scan)
+                && rtree.as_ref().is_some_and(|rt| has_rtree_keys(&conn, rt))
         });
         let extent = native.map(|e| reproject.extent_to_lonlat(&e)).unwrap_or(Extent::EMPTY);
         // Z and M are 0 (none), 1 (every geometry) or 2 (optional: looked for in the first rows).
@@ -454,11 +473,13 @@ impl GpkgSource {
             pk,
             row_order,
             rtree,
+            complete_bounds,
             reproject,
             temp: None,
             file,
             count_kept: kept.is_some(),
             guard: crate::open_guard::Kept::now(),
+            coverage: Mutex::new(None),
         };
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
@@ -513,6 +534,321 @@ impl GpkgSource {
         GeometryType::None
     }
 
+    fn traversal_connection(&self) -> Result<Connection> {
+        let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
+        self.guard.check_sqlite(path)?;
+        let same_file = || {
+            // A missing file is an error of its own, not a replacement.
+            std::fs::metadata(path)?;
+            if id.is_some() && file_identity(path) != *id {
+                return Err(DataError::Format(format!("{}: the file was replaced since it was added; add it again", path.display())));
+            }
+            Ok(())
+        };
+        same_file()?;
+        // An upload's SQLite copy is generated; its bytes were supplied by the caller.
+        let conn = if self.temp.is_some() { crate::provenance::without(|| open_db(path)) } else { open_db(path) }?;
+        same_file()?;
+        Ok(conn)
+    }
+
+    /// Reads indexed matches and rows missing from the index, in the same order as a whole
+    /// read. The ids and fetches share a snapshot, on a connection separate from map reads.
+    ///
+    /// With `pieces`, the features kept are handed to its visitor before the next row is read
+    /// once they hold its bytes, and at the end, and none are returned: the budget then bounds the
+    /// ids and what one piece holds, not the whole area ([`FeatureSource::visit_complete_extent`]).
+    /// The read snapshot stays open while pieces are visited so the coverage proof, picked ids and
+    /// fetched rows stay consistent against concurrent edits: in rollback journal mode writers wait
+    /// or see busy until traversal ends, and in WAL mode checkpointing pauses past this read mark
+    /// (allowing WAL growth from concurrent writes) until the traversal exits, errors or cancels.
+    fn read_clip_area(
+        &self,
+        req: &Request,
+        budget: usize,
+        mut pieces: Option<(usize, &mut dyn FnMut(Vec<Feature>) -> Result<()>)>,
+    ) -> Result<Batch> {
+        use crate::progress;
+        use rusqlite::limits::Limit;
+
+        let unsupported = || DataError::Unsupported("a complete read by extent from this GeoPackage".into());
+        let rt = self.rtree.as_deref().filter(|_| self.complete_bounds.is_some()).ok_or_else(unsupported)?;
+        let pk = quote(self.pk.as_deref().ok_or_else(unsupported)?);
+        let by = match self.row_order {
+            RowOrder::Key => pk.as_str(),
+            RowOrder::Rowid(rowid) => rowid,
+            RowOrder::Scan => return Err(unsupported()),
+        };
+        let limit = clamp_limit(req.limit);
+        let e = self.reproject.request_box(req).filter(|_| req.extent.is_some() && limit != 0).ok_or_else(|| {
+            DataError::Format("GeoPackage: a complete extent read needs source bounds and a positive feature limit".into())
+        })?;
+        let area_too_large = || DataError::Format(format!("GeoPackage: {}; use a smaller {}", super::AREA_OVER_BUDGET, super::CLIP_AREA));
+        let too_many = |limit| {
+            DataError::Format(format!(
+                "GeoPackage: the requested area exceeds the {limit} feature read limit; use a smaller {}",
+                super::CLIP_AREA
+            ))
+        };
+        progress::check()?;
+        progress::begin(0);
+        let mut conn = self.traversal_connection()?;
+        if let Some(probe) = progress::current() {
+            // Counts and the query for missing keys can step over many rows inside SQLite.
+            conn.progress_handler(4096, Some(move || probe.cancelled())).map_err(err)?;
+        }
+        let sql_error = |e: rusqlite::Error| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::OperationInterrupted) => DataError::Cancelled,
+            Some(rusqlite::ErrorCode::TooBig) => area_too_large(),
+            _ => err(e),
+        };
+        let cache_kib = (budget / (8 * 1024)).clamp(1, PAGE_CACHE_KIB);
+        conn.pragma_update(None, "cache_size", -(cache_kib as i64)).map_err(sql_error)?;
+        // Taken for the read and put back once the index is proved: another read of this layer
+        // meanwhile proves it for itself.
+        let mut coverage = coverage::Coverage::before_snapshot(self.coverage.lock().ok().and_then(|mut kept| kept.take()), || {
+            self.traversal_connection().ok()
+        });
+        let _snapshot = conn.unchecked_transaction().map_err(sql_error)?;
+        let table = quote(&self.table);
+        let keys = quote(&format!("{rt}_rowid"));
+        let rt = quote(rt);
+
+        let mut picked = Vec::new();
+        // The list and its growth stay within a quarter of the budget. Candidate ids are
+        // bounded even when rounded index envelopes give more hits than the shapes do.
+        // Read in pieces, the features aren't all held at once: only the budget bounds the ids.
+        let by_budget = budget / (4 * size_of::<i64>());
+        let key_limit = if pieces.is_some() { by_budget } else { super::MAX_LIMIT.min(by_budget) };
+        let past_budget = pieces.is_some() || key_limit < super::MAX_LIMIT;
+        // Rows without a location aren't in the index: past the cap they are what fills it, so the
+        // refusal says so instead of asking for a smaller area, which wouldn't help.
+        // Which cap they reach: the read budget's (which a larger budget lifts) or the feature limit.
+        let unlocated_too_many = |budget_cap: bool| {
+            let cap =
+                if budget_cap { super::AREA_OVER_BUDGET.to_string() } else { format!("reach the {} feature read limit", super::MAX_LIMIT) };
+            DataError::Format(format!(
+                "GeoPackage: with the rows without a location, which Clip keeps whatever its area, {cap}; filter the layer first"
+            ))
+        };
+        let push_picked = |picked: &mut Vec<i64>, id: i64, unlocated: bool| -> Result<()> {
+            if picked.len() == key_limit {
+                return Err(match (unlocated, past_budget) {
+                    (true, budget_cap) => unlocated_too_many(budget_cap),
+                    (false, true) => area_too_large(),
+                    (false, false) => too_many(super::MAX_LIMIT),
+                });
+            }
+            if picked.len() == picked.capacity() {
+                let next = picked.capacity().saturating_mul(2).max(CHUNK).min(key_limit);
+                picked.try_reserve_exact(next - picked.len()).map_err(|_| area_too_large())?;
+            }
+            picked.push(id);
+            Ok(())
+        };
+        let pick = |picked: &mut Vec<i64>, sql: &str, args: &[f64], unlocated: bool| -> Result<()> {
+            let mut st = conn.prepare(sql).map_err(sql_error)?;
+            let mut rows = st.query(params_from_iter(args)).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                if picked.len().is_multiple_of(CHUNK) {
+                    progress::check()?;
+                }
+                push_picked(picked, row.get::<_, i64>(0).map_err(sql_error)?, unlocated)?;
+            }
+            Ok(())
+        };
+        let args = [e.min_x, e.max_x, e.min_y, e.max_y];
+        let hits = format!("SELECT id FROM {rt} WHERE {RTREE_OVERLAPS}");
+        match self.row_order {
+            RowOrder::Key => pick(&mut picked, &hits, &args, false)?,
+            _ => pick(
+                &mut picked,
+                &format!("SELECT t.{by} FROM ({hits}) AS hits CROSS JOIN {table} AS t ON t.{pk} = hits.id"),
+                &args,
+                false,
+            )?,
+        }
+
+        // A maintained R-tree has one key per indexed feature and leaves NULL and empty
+        // geometries out. For dense table keys its count can prove all the rows indexed
+        // without scanning feature pages. A wider key span may just have gaps, so compare with
+        // the actual table count before probing for missing keys. The counts share the snapshot.
+        if let Some(missing) = coverage.as_ref().and_then(coverage::Coverage::proved) {
+            for &id in missing.iter() {
+                push_picked(&mut picked, id, true)?;
+            }
+        } else {
+            let count = |table: &str, key: &str| {
+                coverage::count_rows(&conn, table, key, budget, &|| self.traversal_connection(), &|| {
+                    coverage.as_ref().is_some_and(coverage::Coverage::unchanged)
+                })
+            };
+            let indexed = count(&keys, "rowid")?;
+            let (first, last): (Option<i64>, Option<i64>) = conn
+                .query_row(&format!("SELECT (SELECT min({by}) FROM {table}), (SELECT max({by}) FROM {table})"), [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(sql_error)?;
+            let dense = first.zip(last).is_some_and(|(first, last)| i128::from(last) - i128::from(first) + 1 == i128::from(indexed));
+            let before = picked.len();
+            if !dense && indexed != count(&table, by)? {
+                // Only ids come through this scan, even in a table with large geometries.
+                pick(
+                    &mut picked,
+                    &format!("SELECT t.{by} FROM {table} AS t WHERE NOT EXISTS (SELECT 1 FROM {keys} AS k WHERE k.rowid = t.{pk})"),
+                    &[],
+                    true,
+                )?;
+            }
+            if let Some(coverage) = coverage.as_mut() {
+                coverage.prove(picked.get(before..).unwrap_or_default());
+            }
+        }
+        if let Ok(mut kept) = self.coverage.lock() {
+            *kept = coverage;
+        }
+        progress::check()?;
+        picked.sort_unstable();
+
+        let fields = &self.info.fields;
+        let select = self.select_list();
+        let row_budget = SqliteRowBudget::install(&conn)?;
+        let copies = sqlite_cell_copies(&conn)?;
+        let length_check = self.row_length_check(fields, copies);
+        // Include SQLite's overhead beside the page data, as in a whole read.
+        let fixed = (cache_kib * 2048).saturating_add(picked.capacity().saturating_mul(size_of::<i64>())).saturating_add(64 << 10);
+        let count_space = fields.len().saturating_mul(6 * size_of::<usize>());
+        let room = budget.saturating_sub(fixed.saturating_add(count_space));
+        // Half remains for the installed columns, including their row slots.
+        let held_limit = room / 2;
+        let mut held = 0usize;
+        let mut out = Batch { complete: true, ..Batch::default() };
+        let mut kept = 0u64;
+        let piecewise = pieces.is_some();
+        progress::begin(if piecewise { picked.len().saturating_mul(2) } else { picked.len() });
+        let mut pending_progress = 0usize;
+        for chunk in picked.chunks(CHUNK) {
+            progress::check()?;
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT {select} FROM {table} WHERE {by} IN ({marks}) AND ({length_check}) ORDER BY {by}");
+            let mut st = conn.prepare(&sql).map_err(sql_error)?;
+            let prepared = usize::try_from(st.get_status(rusqlite::StatementStatus::MemUsed)).unwrap_or(0);
+            let mut rows = st.query(params_from_iter(chunk)).map_err(sql_error)?;
+            loop {
+                // A piece ends between rows, its features in the order they were read, at its
+                // bytes or half what the features read may hold (`held_limit`), whichever is less. Row
+                // slots count too, so a Point layer with no attributes still emits pieces.
+                let held_bytes = held.saturating_add(out.features.capacity().saturating_mul(size_of::<Feature>()));
+                if let Some((bytes, visit)) = pieces.as_mut()
+                    && !out.features.is_empty()
+                    && held_bytes >= (*bytes).min(held_limit / 2)
+                {
+                    visit(std::mem::take(&mut out.features))?;
+                    held = 0;
+                    if pending_progress > 0 {
+                        progress::step(std::mem::take(&mut pending_progress))?;
+                    }
+                }
+                let allocated = held.saturating_add(out.features.capacity().saturating_mul(size_of::<Feature>()));
+                let left = room.saturating_sub(prepared.saturating_add(allocated));
+                row_budget.limit.store(left, Relaxed);
+                // Bound even a single value on a table where SQLite must evaluate its affinity
+                // before the SQL length check can inspect it.
+                conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, cell_cap(left / copies)).map_err(sql_error)?;
+                let r = match rows.next() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) if row_budget.rejected.load(Relaxed) != 0 => return Err(area_too_large()),
+                    Err(e) => return Err(sql_error(e)),
+                };
+                progress::step(1)?;
+                if piecewise {
+                    pending_progress = pending_progress.saturating_add(1);
+                }
+                let (cells, decoded) = feature_workspace(r, fields);
+                if cells.saturating_add(decoded) > left {
+                    return Err(area_too_large());
+                }
+                match self.feature(r, fields, true, true, Some(&e), req, &mut out)? {
+                    Row::Feature(f) => {
+                        if out.features.len() == limit {
+                            return Err(too_many(limit));
+                        }
+                        held = held.saturating_add(super::chunk_memory::feature_bytes(&f));
+                        let len = out.features.len();
+                        let capacity = out.features.capacity();
+                        let slots =
+                            if len < capacity { capacity } else { capacity.saturating_mul(2).max(CHUNK).min(picked.len()).min(limit) };
+                        if held.saturating_add(slots.saturating_mul(size_of::<Feature>())) > held_limit {
+                            return Err(area_too_large());
+                        }
+                        out.features.try_reserve_exact(slots - len).map_err(|_| area_too_large())?;
+                        out.features.push(f);
+                        kept += 1;
+                    }
+                    Row::Skip => {}
+                    Row::Bad => out.skipped += 1,
+                }
+            }
+            // The next statement's SQL and IN-list have their own bounds.
+            conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_MAX).map_err(sql_error)?;
+        }
+        progress::check()?;
+        out.matched = kept;
+        if let Some((_, visit)) = pieces {
+            let last = std::mem::take(&mut out.features);
+            if !last.is_empty() {
+                visit(last)?;
+            }
+            if pending_progress > 0 {
+                progress::step(std::mem::take(&mut pending_progress))?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// SQLite can check the sizes of stored cells before it loads them.
+    fn row_length_check(&self, fields: &[Field], copies: usize) -> String {
+        use std::fmt::Write;
+        let width = fields.len();
+        let cols = self
+            .pk
+            .as_deref()
+            .filter(|_| !matches!(self.row_order, RowOrder::Key))
+            .into_iter()
+            .chain([self.geom.as_str()])
+            .chain(fields.iter().map(|f| f.name.as_str()));
+        let mut sql = format!(
+            "CASE WHEN rustgis_file_fits() THEN 1 WHEN rustgis_row_has_room({} + {copies} * (",
+            32usize.saturating_mul(width.saturating_add(2))
+        );
+        for (i, name) in cols.clone().enumerate() {
+            if i > 0 {
+                sql.push_str(if i.is_multiple_of(32) { ") + (" } else { " + " });
+            } else {
+                sql.push('(');
+            }
+            let _ = write!(sql, "coalesce(octet_length({}), 0)", quote(name));
+        }
+        sql.push_str("))) THEN 1 ELSE rustgis_row_fits(");
+        for (i, name) in cols.enumerate() {
+            // Keep the depth below SQLite's expression depth limit for wide tables.
+            if i > 0 {
+                sql.push_str(if i.is_multiple_of(32) { ") + (" } else { " + " });
+            } else {
+                sql.push('(');
+            }
+            let col = quote(name);
+            let _ = write!(
+                sql,
+                "CASE typeof({col}) WHEN 'text' THEN max(32, ({copies} * octet_length({col}) + 25) & -16) \
+                 WHEN 'blob' THEN max(32, (octet_length({col}) + 25) & -16) ELSE 0 END"
+            );
+        }
+        sql.push_str(")) END");
+        sql
+    }
+
     fn select_list(&self) -> String {
         self.select_list_of(&self.info.fields)
     }
@@ -542,38 +878,41 @@ impl GpkgSource {
     /// Turns a row (id, geometry, fields…) into a feature; `None` for an unreadable geometry.
     /// Without `keep_geometry` the geometry is still read, so the same rows are unreadable, but
     /// the feature is given without it.
-    /// Dates that aren't ones are counted in `unread_dates` ([`Batch::unread_dates`]), date-times
-    /// rounded to the microsecond in `rounded_dates`.
+    /// Complete extent reads keep unlocated rows for Clip's diagnostics. The counts in `out`
+    /// report unreadable dates, rounding and replacement of invalid UTF-8.
     fn feature(
         &self,
         r: &rusqlite::Row<'_>,
         fields: &[Field],
         keep_geometry: bool,
+        keep_unlocated: bool,
         native: Option<&Extent>,
         req: &Request,
-        unread_dates: &mut Vec<usize>,
-        rounded_dates: &mut Vec<usize>,
-        not_utf8: &mut Vec<usize>,
+        out: &mut Batch,
     ) -> Result<Row> {
         // Integer keys, negative ones too, map to distinct ids.
         let Some(id) = r.get::<_, Option<i64>>(0).map_err(err)?.map(|i| i as u64) else { return Ok(Row::Bad) };
         let mut attrs = || -> Result<Vec<Value>> {
-            let mut out = Vec::new();
-            out.try_reserve_exact(fields.len()).map_err(|_| DataError::Format("not enough memory for the GeoPackage fields".into()))?;
+            let mut values = Vec::new();
+            values.try_reserve_exact(fields.len()).map_err(|_| DataError::Format("not enough memory for the GeoPackage fields".into()))?;
             for (k, f) in fields.iter().enumerate() {
-                out.push(match r.get_ref(k + 2).map(|v| value(v, f.ty, unread_dates, Some(&mut *rounded_dates), &mut *not_utf8, k)) {
-                    Ok(v) => v,
-                    // The select list holds a column for every field, so there is no column to miss.
-                    Err(_) => Value::Null,
-                });
+                values.push(
+                    match r
+                        .get_ref(k + 2)
+                        .map(|v| value(v, f.ty, &mut out.unread_dates, Some(&mut out.rounded_dates), &mut out.not_utf8, k))
+                    {
+                        Ok(v) => v,
+                        // The select list holds a column for every field, so there is no column to miss.
+                        Err(_) => Value::Null,
+                    },
+                );
             }
-            Ok(out)
+            Ok(values)
         };
         let blob = match r.get_ref(1).map_err(err)? {
             ValueRef::Blob(b) if !is_whole_empty_blob(b) => b,
-            // A row without geometry (NULL, or an empty one) is kept in a whole read; it has no
-            // place to match an extent.
-            ValueRef::Null | ValueRef::Blob(_) if req.extent.is_none() => {
+            // An unlocated row (NULL, or an empty geometry) matches no view extent.
+            ValueRef::Null | ValueRef::Blob(_) if keep_unlocated || req.extent.is_none() => {
                 return Ok(Row::Feature(Feature { id, geometry: None, attrs: attrs()? }));
             }
             ValueRef::Null | ValueRef::Blob(_) => return Ok(Row::Skip),
@@ -586,7 +925,7 @@ impl GpkgSource {
             return Ok(Row::Skip);
         }
         let Some(placed) = wkb::decode(body).and_then(|g| self.reproject.place(g, req)) else { return Ok(Row::Bad) };
-        if !placed.inside {
+        if !(placed.inside || keep_unlocated && placed.geometry.coord_count() == 0) {
             return Ok(Row::Skip);
         }
         Ok(Row::Feature(Feature { id, geometry: keep_geometry.then_some(placed.geometry), attrs: attrs()? }))
@@ -635,6 +974,26 @@ impl FeatureSource for GpkgSource {
         self.reproject.crs()
     }
 
+    fn complete_extent_bounds(&self) -> Option<Extent> {
+        self.complete_bounds
+    }
+
+    fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
+        let budget = super::read_budget::reserve();
+        self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX), None)
+    }
+
+    /// Hands over the features kept, the rows fetched together at a time, once they hold `bytes`.
+    fn visit_complete_extent(
+        &self,
+        req: &Request,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        let budget = super::read_budget::reserve();
+        Some(self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX), Some((bytes, visit))))
+    }
+
     /// Samples native-envelope matches, or decoded view matches when the native box is refused.
     /// Scans count records and check Cancel between them.
     fn read(&self, req: &Request) -> Result<Batch> {
@@ -668,7 +1027,7 @@ impl FeatureSource for GpkgSource {
                 // The index gives the matching ids; an evenly spread sample of them is fetched.
                 // Counted first, then streamed keeping every `step`-th, so a huge match never sits
                 // in memory as a list of ids.
-                let filter = format!("FROM {} WHERE maxx >= ?1 AND minx <= ?2 AND maxy >= ?3 AND miny <= ?4", quote(rt));
+                let filter = format!("FROM {} WHERE {RTREE_OVERLAPS}", quote(rt));
                 let args = [e.min_x, e.max_x, e.min_y, e.max_y];
                 let n: i64 = conn.query_row(&format!("SELECT COUNT(*) {filter}"), args, |r| r.get(0)).map_err(err)?;
                 out.matched = u64::try_from(n).unwrap_or(0);
@@ -700,16 +1059,7 @@ impl FeatureSource for GpkgSource {
                     let mut st = conn.prepare(&sql).map_err(err)?;
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
                     while let Some(r) = rows.next().map_err(err)? {
-                        let row = self.feature(
-                            r,
-                            &self.info.fields,
-                            true,
-                            native.as_ref(),
-                            req,
-                            &mut out.unread_dates,
-                            &mut out.rounded_dates,
-                            &mut out.not_utf8,
-                        )?;
+                        let row = self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)?;
                         push(row, &mut out);
                     }
                     if out.features.len() >= limit {
@@ -750,16 +1100,7 @@ impl FeatureSource for GpkgSource {
                     if known && !sample.wants() {
                         continue;
                     }
-                    match self.feature(
-                        r,
-                        &self.info.fields,
-                        true,
-                        native.as_ref(),
-                        req,
-                        &mut out.unread_dates,
-                        &mut out.rounded_dates,
-                        &mut out.not_utf8,
-                    )? {
+                    match self.feature(r, &self.info.fields, true, false, native.as_ref(), req, &mut out)? {
                         Row::Feature(f) if known || sample.wants() => sample.keep(f),
                         Row::Feature(_) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
@@ -846,20 +1187,7 @@ impl GpkgSource {
     ) -> Result<Batch> {
         let keep_geometry = only.is_none();
         let fields = only.unwrap_or(&self.info.fields);
-        let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
-        self.guard.check_sqlite(path)?;
-        let same_file = || {
-            // A missing file is an error of its own, not a replacement.
-            std::fs::metadata(path)?;
-            if id.is_some() && file_identity(path) != *id {
-                return Err(DataError::Format(format!("{}: the file was replaced since it was added; add it again", path.display())));
-            }
-            Ok(())
-        };
-        same_file()?;
-        // An upload's SQLite copy is generated; its bytes were supplied by the caller.
-        let conn = if self.temp.is_some() { crate::provenance::without(|| open_db(path)) } else { open_db(path) }?;
-        same_file()?;
+        let conn = self.traversal_connection()?;
         let workspace = sink.workspace_check();
         // Keep the logical page count, including committed WAL pages, and the feature scan
         // on one snapshot even while another connection writes.
@@ -922,51 +1250,12 @@ impl GpkgSource {
         let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields), quote(&self.table));
         let mut row_bound = 0;
         let budget = if guarded {
-            use std::fmt::Write;
-            let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
             // A stored record fits in the database's logical pages. Account for SQLite's
             // per-field buffers, and for UTF-16 text and its UTF-8 conversion overlapping.
-            let copies = if encoding.eq_ignore_ascii_case("utf-8") { 1usize } else { 3 };
+            let copies = sqlite_cell_copies(&conn)?;
             row_bound = page_bytes.saturating_mul(copies).saturating_add(width.saturating_add(2).saturating_mul(64));
-            // SQLite reads the length of stored text and blobs from the record header.
-            // A cheap upper bound usually fits. Near the limit use the exact charge so
-            // numeric values and short allocations do not cause a false refusal.
-            let cols = self
-                .pk
-                .as_deref()
-                .filter(|_| !matches!(self.row_order, RowOrder::Key))
-                .into_iter()
-                .chain([self.geom.as_str()])
-                .chain(fields.iter().map(|f| f.name.as_str()));
-            let _ = write!(
-                sql,
-                " WHERE CASE WHEN rustgis_file_fits() THEN 1 WHEN rustgis_row_has_room({} + {copies} * (",
-                32usize.saturating_mul(width.saturating_add(2))
-            );
-            for (i, name) in cols.clone().enumerate() {
-                if i > 0 {
-                    sql.push_str(if i.is_multiple_of(32) { ") + (" } else { " + " });
-                } else {
-                    sql.push('(');
-                }
-                let _ = write!(sql, "coalesce(octet_length({}), 0)", quote(name));
-            }
-            sql.push_str("))) THEN 1 ELSE rustgis_row_fits(");
-            for (i, name) in cols.enumerate() {
-                // Keep the depth below SQLite's expression depth limit for wide tables.
-                if i > 0 {
-                    sql.push_str(if i.is_multiple_of(32) { ") + (" } else { " + " });
-                } else {
-                    sql.push('(');
-                }
-                let col = quote(name);
-                let _ = write!(
-                    sql,
-                    "CASE typeof({col}) WHEN 'text' THEN max(32, ({copies} * octet_length({col}) + 25) & -16) \
-                     WHEN 'blob' THEN max(32, (octet_length({col}) + 25) & -16) ELSE 0 END"
-                );
-            }
-            sql.push_str(")) END");
+            sql.push_str(" WHERE ");
+            sql.push_str(&self.row_length_check(fields, copies));
             Some(SqliteRowBudget::install(&conn)?)
         } else {
             None
@@ -1052,25 +1341,7 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
-                    let held = match r.get_ref(col) {
-                        Ok(ValueRef::Text(s) | ValueRef::Blob(s)) => block(s.len()),
-                        _ => 0,
-                    };
-                    bytes.saturating_add(held)
-                });
-                let geometry = match r.get_ref(1) {
-                    Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => {
-                        split_blob(blob).map_or(0, |(_, body)| wkb::decode_workspace(body))
-                    }
-                    _ => 0,
-                };
-                let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
-                    Ok(ValueRef::Text(bytes)) => Some((bytes, f.ty == FieldType::Text)),
-                    Ok(ValueRef::Blob(bytes)) if f.ty == FieldType::Text => Some((bytes, true)),
-                    _ => None,
-                });
-                let attrs = super::gpkg_blob::attrs_workspace(width, text);
+                let (cells, decoded) = feature_workspace(r, fields);
                 let rest = cache_bytes.saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let statement = if guarded {
                     prepared_bytes
@@ -1079,7 +1350,7 @@ impl GpkgSource {
                     // fourteenth of a whole read's time. Where it holds from row to row, the last
                     // answer stands while the row's total with it is at most half the room left,
                     // and is asked again nearer the limit.
-                    let row = rest.saturating_add(geometry).saturating_add(attrs);
+                    let row = rest.saturating_add(decoded);
                     match (asked_statement, workspace_left) {
                         (Some(asked), Some(left)) if holds && asked.saturating_add(row).saturating_mul(2) <= left() => asked,
                         _ => {
@@ -1090,21 +1361,12 @@ impl GpkgSource {
                     }
                 };
                 let decoder = rest.saturating_add(statement);
-                check(decoder.saturating_add(geometry).saturating_add(attrs))?;
+                check(decoder.saturating_add(decoded))?;
                 decoder
             } else {
                 0
             };
-            match self.feature(
-                r,
-                fields,
-                keep_geometry,
-                native.as_ref(),
-                &req,
-                &mut out.unread_dates,
-                &mut out.rounded_dates,
-                &mut out.not_utf8,
-            )? {
+            match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
                 Row::Feature(f) => {
                     out.matched += 1;
                     sink.push(f, || decoder)?;
@@ -1116,6 +1378,48 @@ impl GpkgSource {
         sink.finish()?;
         Ok(out)
     }
+}
+
+/// SQLite's row buffers and the Rust allocations needed to decode them.
+fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field]) -> (usize, usize) {
+    use crate::memory::allocation_block as block;
+    let st = r.as_ref();
+    let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
+        let held = match r.get_ref(col) {
+            Ok(ValueRef::Text(s) | ValueRef::Blob(s)) => block(s.len()),
+            _ => 0,
+        };
+        bytes.saturating_add(held)
+    });
+    let geometry = match r.get_ref(1) {
+        Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => split_blob(blob).map_or(0, |(_, body)| wkb::decode_workspace(body)),
+        _ => 0,
+    };
+    let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
+        Ok(ValueRef::Text(bytes)) => Some((bytes, f.ty == FieldType::Text)),
+        Ok(ValueRef::Blob(bytes)) if f.ty == FieldType::Text => Some((bytes, true)),
+        _ => None,
+    });
+    let attrs = super::gpkg_blob::attrs_workspace(fields.len(), text);
+    (cells, geometry.saturating_add(attrs))
+}
+
+fn sqlite_cell_copies(conn: &Connection) -> Result<usize> {
+    let encoding = conn.pragma_query_value(None, "encoding", |row| row.get::<_, String>(0)).map_err(err)?;
+    Ok(if encoding.eq_ignore_ascii_case("utf-8") { 1 } else { 3 })
+}
+
+/// The key-to-node table SQLite maintains for a GeoPackage R-tree. Ordinary tables
+/// named like an R-tree do not provide this complete-read path.
+fn has_rtree_keys(conn: &Connection, rt: &str) -> bool {
+    conn.query_row(
+        "SELECT count(*) = 2 FROM pragma_table_list WHERE schema = 'main' AND
+           ((name = ?1 COLLATE NOCASE AND type = 'virtual') OR
+            (name = ?1 || '_rowid' COLLATE NOCASE AND type = 'shadow'))",
+        [rt],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
 }
 
 /// Whether SQLite's measure of a whole read's statement (MEMUSED) holds from row to row, so its
@@ -2212,6 +2516,97 @@ fn not_gpkg(e: rusqlite::Error) -> DataError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpkg_clip_area_keeps_unlocated_rows_and_row_diagnostics() {
+        use super::*;
+        use rustgis_geom::Coord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.gpkg");
+        let mut ds = crate::Dataset::new(
+            "points",
+            GeometryType::Point,
+            vec![Field::new("day", FieldType::Date), Field::new("stamp", FieldType::DateTime), Field::new("label", FieldType::Text)],
+        );
+        for xy in [Some(0.0), None, Some(10.0), None, Some(0.5), None] {
+            ds.push_next(xy.map(|v| crate::Geometry::Point(Coord::new(v, v))), vec![Value::Null; 3]);
+        }
+        write(&ds, &path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER rtree_points_geom_update2;
+             DROP TRIGGER rtree_points_geom_update4;
+             DROP TRIGGER rtree_points_geom_update5;
+             DROP TRIGGER rtree_points_geom_update6;
+             DROP TRIGGER rtree_points_geom_update7;
+             UPDATE points SET day = 'bad date' WHERE fid = 2;
+             UPDATE points SET stamp = '2026-01-01T12:00:00.1234567Z' WHERE fid = 4;
+             UPDATE points SET geom = x'47500011E61000000101000000000000000000F87F000000000000F87F' WHERE fid = 4;
+             UPDATE points SET label = CAST(x'FF' AS TEXT) WHERE fid = 5;
+             UPDATE points SET geom = x'475000' WHERE fid = 6;",
+        )
+        .unwrap();
+
+        let src = GpkgSource::open(&path, None).unwrap();
+        assert_eq!(src.complete_extent_bounds(), Some(Extent::new(0.0, 0.0, 10.0, 10.0)));
+        let req = Request { extent: Some(Extent::new(-1.0, -1.0, 1.0, 1.0)), ..Request::all() };
+        let whole = src.read(&Request::all()).unwrap();
+        let area = src.read_complete_extent(&req).unwrap();
+        assert!(area.complete);
+        assert_eq!(area.matched, 4);
+        assert_eq!(area.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2, 4, 5]);
+        assert_eq!(area.features, whole.features.into_iter().filter(|f| f.id != 3).collect::<Vec<_>>());
+        assert_eq!((area.skipped, area.unread_dates, area.rounded_dates, area.not_utf8), (1, vec![1], vec![0, 1], vec![0, 0, 1]));
+
+        {
+            let cancel = crate::progress::tests::Counted::cancelling_after(1);
+            let _probe = crate::progress::install(Some(cancel));
+            assert!(matches!(src.read_complete_extent(&req), Err(DataError::Cancelled)));
+        }
+        let limited = Request { limit: 3, ..req };
+        let err = src.read_complete_extent(&limited).unwrap_err().to_string();
+        assert!(err.contains("3 feature read limit") && err.contains("use a smaller clip area"), "{err}");
+
+        db.execute("UPDATE points SET label = CAST(zeroblob(2000000) AS TEXT) WHERE fid = 1", []).unwrap();
+        let err = src.read_clip_area(&req, 1 << 20, None).unwrap_err().to_string();
+        assert!(err.contains("read budget") && err.contains("use a smaller clip area"), "{err}");
+    }
+
+    /// Rows fetched together that hold more than the budget leaves for features: read whole they
+    /// are refused, and in pieces each piece ends before they reach it.
+    #[test]
+    fn rows_fetched_together_past_the_budget_are_read_in_pieces() {
+        use super::*;
+        use crate::{Dataset, Geometry};
+        use rustgis_geom::Coord;
+        let mut ds = Dataset::new("wide", GeometryType::Point, vec![Field::new("note", FieldType::Text)]);
+        for i in 0..200u32 {
+            ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), vec![Value::Text("x".repeat(20_000))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.gpkg");
+        write(&ds, &path).unwrap();
+        let src = GpkgSource::open(&path, None).unwrap();
+        let req = Request { extent: Some(Extent::new(-1.0, -1.0, 21.0, 11.0)), ..Request::all() };
+        let budget = 2 << 20;
+        let err = src.read_clip_area(&req, budget, None).unwrap_err().to_string();
+        assert!(err.contains("read budget"), "{err}");
+        let (mut pieces, mut ids) = (0, Vec::new());
+        let batch = src
+            .read_clip_area(
+                &req,
+                budget,
+                Some((usize::MAX, &mut |piece| {
+                    pieces += 1;
+                    ids.extend(piece.iter().map(|f| f.id));
+                    Ok(())
+                })),
+            )
+            .unwrap();
+        assert!(pieces > 1, "{pieces}");
+        assert_eq!(batch.matched, 200);
+        assert_eq!(ids, ds.features.rows().map(|r| r.id()).collect::<Vec<_>>());
+    }
 
     /// A whole read's statement on an ordinary table of a UTF-8 database, with a REAL column, as
     /// the reader selects it, measures the same on every row however long the row's text, so its
@@ -2780,5 +3175,84 @@ mod tests {
             std::fs::write(&journal, bytes).unwrap();
             assert_eq!(super::names_super_journal(journal.as_os_str()), names, "{sum}");
         }
+    }
+
+    /// What a complete read proved of the index is used again while the file is unchanged, and
+    /// proved anew after an edit in either journal mode, checkpointed or not, so a row added
+    /// without a location is never left out.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_index_proved_complete_is_proved_again_after_an_edit() {
+        use super::{Extent, FeatureSource, GpkgSource};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cov.gpkg");
+        let mut ds = crate::Dataset::new("polys", crate::GeometryType::Polygon, vec![crate::Field::new("pad", crate::FieldType::Text)]);
+        let pad = "p".repeat(16);
+        for i in 0..400i64 {
+            let x = (i % 40) as f64;
+            let y = (i / 40) as f64;
+            let ring = vec![
+                rustgis_geom::Coord::new(x, y),
+                rustgis_geom::Coord::new(x + 0.4, y),
+                rustgis_geom::Coord::new(x + 0.4, y + 0.4),
+                rustgis_geom::Coord::new(x, y + 0.4),
+                rustgis_geom::Coord::new(x, y),
+            ];
+            ds.push_next(Some(crate::Geometry::Polygon(vec![vec![ring]])), vec![crate::Value::Text(pad.clone())]);
+        }
+        super::write(&ds, &db).unwrap();
+
+        let req = crate::source::Request { extent: Some(Extent::new(0.0, 0.0, 5.0, 5.0)), ..crate::source::Request::all() };
+        let src = GpkgSource::open(&db, None).unwrap();
+        let first = src.read_complete_extent(&req).unwrap();
+        assert!(first.features.len() >= 25);
+        assert!(first.features.iter().all(|f| f.geometry.is_some()));
+        // A second read uses what the first proved.
+        let second = src.read_complete_extent(&req).unwrap();
+        assert_eq!(first.features, second.features);
+        assert!(src.coverage.lock().unwrap().as_ref().unwrap().proved().is_some());
+
+        // Without the R-tree's triggers, whose functions plain SQLite lacks, to edit the table here.
+        let w = rusqlite::Connection::open(&db).unwrap();
+        let triggers: Vec<String> = w
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'polys'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        for t in triggers {
+            w.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+        }
+        // Gaps in the keys, every row still in the index.
+        w.execute("DELETE FROM polys WHERE fid BETWEEN 100 AND 200", []).unwrap();
+        w.execute("DELETE FROM rtree_polys_geom WHERE id BETWEEN 100 AND 200", []).unwrap();
+        let after_gap = src.read_complete_extent(&req).unwrap();
+        assert_eq!(after_gap.features.iter().filter(|f| f.geometry.is_none()).count(), 0);
+
+        // A row without a location, for this source and for one opened after it.
+        w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9000, NULL, 'u1')", []).unwrap();
+        let with_u1 = src.read_complete_extent(&req).unwrap();
+        assert_eq!(with_u1.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
+        let fresh = GpkgSource::open(&db, None).unwrap();
+        let fresh_u1 = fresh.read_complete_extent(&req).unwrap();
+        assert_eq!(fresh_u1.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
+        drop(fresh);
+
+        // Another that only the write-ahead log holds.
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9001, NULL, 'u2')", []).unwrap();
+        let with_u2 = src.read_complete_extent(&req).unwrap();
+        assert_eq!(with_u2.features.iter().filter(|f| f.geometry.is_none()).count(), 2);
+        // Read again with nothing changed, from the rows kept.
+        assert_eq!(src.coverage.lock().unwrap().as_ref().unwrap().proved().unwrap().len(), 2);
+        let with_u2_again = src.read_complete_extent(&req).unwrap();
+        assert_eq!(with_u2_again.features.iter().filter(|f| f.geometry.is_none()).count(), 2);
+
+        // Another, checkpointed at once.
+        w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9002, NULL, 'u3')", []).unwrap();
+        let _: (i64, i64, i64) = w.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        let with_u3 = src.read_complete_extent(&req).unwrap();
+        assert_eq!(with_u3.features.iter().filter(|f| f.geometry.is_none()).count(), 3);
     }
 }

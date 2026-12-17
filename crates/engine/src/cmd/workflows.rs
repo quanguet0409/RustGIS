@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
+use rustgis_data::error::ErrorCode;
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
@@ -99,13 +100,17 @@ pub fn commands() -> Vec<C> {
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Viewshed", viewshed_work)
             .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
-        C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight)
+            .read_ahead("Line Of Sight", true, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .params(
             r#"{"layer": elevation raster name|id, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
         ),
         C::new("analysis.interpolate", "Geostatistical Wizard", "Analyze › Workflows", interpolate).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Interpolate (IDW)", interpolate_work)
             .params(
-            r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 2, "neighbors"?: 12, "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
+            r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 0.5 to 10 (default 2: a value outside is set to the nearer end, with a notice), "neighbors"?: whole number 1 to 32 (default 12: above 32 is capped at 32, with a notice), "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
         ),
         C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
@@ -129,7 +134,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?}"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number}"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
@@ -164,6 +169,9 @@ fn raster_of(s: &Session, name: &str) -> Result<Input, String> {
 #[derive(Clone)]
 pub(crate) struct Input {
     held: std::sync::Arc<Raster>,
+    /// The layer's id, which stays as it is renamed.
+    #[cfg(not(target_arch = "wasm32"))]
+    layer: u32,
     layer_name: String,
     /// The local file, for a raster read in place.
     file: Option<String>,
@@ -175,11 +183,24 @@ impl Input {
     /// The raster layer named `name`.
     pub(crate) fn of(input: &impl super::InputSource, name: &str) -> Result<Input, String> {
         let context = input.input_context();
-        let rl = context.map().layer_by_name(name).and_then(|l| Some((l, l.raster.as_ref()?)));
-        let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
-        let held = super::raster::pixels_of(Some(rl), &l.name, || format!("no raster layer '{name}'"))?;
+        let l = context.map().layer_by_name(name).ok_or_else(|| format!("no raster layer '{name}'"))?;
+        Input::of_layer(l)
+    }
+
+    /// The raster layer `l`, for a command given it by its id too, whatever other layers are named.
+    pub(crate) fn of_layer(l: &rustgis_map::Layer) -> Result<Input, String> {
+        let none = || format!("no raster layer '{}'", l.name);
+        let rl = l.raster.as_ref().ok_or_else(none)?;
+        let held = super::raster::pixels_of(Some(rl), &l.name, none)?;
         let file = rl.path.clone().filter(|_| rl.tiled);
-        Ok(Input { held, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
+        Ok(Input {
+            held,
+            #[cfg(not(target_arch = "wasm32"))]
+            layer: l.id,
+            layer_name: l.name.clone(),
+            file,
+            open_guard: rl.open_guard.clone(),
+        })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -189,7 +210,6 @@ impl Input {
     }
 
     /// The layer's name, as the map has it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn layer_name(&self) -> &str {
         &self.layer_name
     }
@@ -277,6 +297,173 @@ impl Input {
         let _ = (part, share);
         self.read()
     }
+}
+
+/// The part of a file read in place a command along a line reads ([`ground_along`]), with what
+/// reading it says: read on a thread of the app's before the command runs ([`ground_ahead`]), or
+/// as it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Ground {
+    /// `None` where the file isn't there now.
+    read: Result<Option<Read>, String>,
+    notes: Vec<super::gp::ReadNote>,
+}
+
+/// The lines a command reads the ground along ([`ground_along`]): the longitude/latitude box of
+/// their points, and whether a leg of them has ends more than 180° apart, which
+/// [`rasterops::profile`] runs the short way round, across 180°, outside that box; and whether they
+/// are more than one, read together.
+#[derive(Clone, Copy)]
+pub(crate) struct Along {
+    extent: Extent,
+    round: bool,
+    several: bool,
+}
+
+impl Along {
+    pub(crate) fn of(paths: &[&[Coord]]) -> Along {
+        let mut along = Along { extent: Extent::EMPTY, round: false, several: paths.len() > 1 };
+        for path in paths {
+            for c in *path {
+                along.extent.expand(*c);
+            }
+            along.round |= path.windows(2).any(|w| matches!(w, [a, c] if (c.x - a.x).abs() > 180.0));
+        }
+        along
+    }
+}
+
+/// What a prepared read of `command`'s ground `along` is kept by: the layer (by its id, which stays
+/// as it is renamed), its file and the box, so a read of another is never taken for it.
+#[cfg(not(target_arch = "wasm32"))]
+fn ground_key(input: &Input, along: &Along, command: &str) -> String {
+    let e = along.extent;
+    let box_ = [e.min_x, e.min_y, e.max_x, e.max_y];
+    format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
+}
+
+/// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web
+/// Mercator, or within half a cell of it on one in degrees that goes all the way round, where the
+/// raster held reads on round its columns and a part of the file, which stops at its edges, can't
+/// ([`super::imagery::turns_onto`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn goes_round(input: &Input, along: &Along) -> bool {
+    along.round || super::imagery::turns_onto(&input.held, &along.extent).is_none()
+}
+
+/// The part of `input`'s file under `along` that [`ground_along`] reads, with pixels of the layer's
+/// overview round it ([`super::imagery::extent_part_around`]): `None` for a layer not read in place
+/// from a file, where the lines go round its edge ([`goes_round`]), and where the box has no part
+/// of the raster. The file isn't looked at: this runs on the app's window thread too.
+#[cfg(not(target_arch = "wasm32"))]
+fn ground_part(input: &Input, along: &Along) -> Option<rustgis_data::raster::Part> {
+    input.file()?;
+    if along.round {
+        return None;
+    }
+    super::imagery::extent_part_around(&input.held, &along.extent)
+}
+
+/// The part of `input`'s file under `part` read, at the finest level a run can hold
+/// ([`Input::read_part`]), with what its run says of it. One read of the file: the GeoTIFF reader
+/// looks at Cancel between the strips or tiles it decodes, through the progress probe of the run
+/// it is read in (the app's read ahead, a tool's), and gives
+/// [`rustgis_data::DataError::Cancelled`]; a strip or tile being decoded is finished first. A file
+/// that isn't there now gives no read: the command reads the raster the layer holds, as before the
+/// file was read (#4597).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ground(input: &Input, part: rustgis_data::raster::Part) -> Ground {
+    if !input.file().is_some_and(|(_, path)| std::path::Path::new(path).is_file()) {
+        return Ground { read: Ok(None), notes: Vec::new() };
+    }
+    let mut run = RunReads::start();
+    // Share 1: this run's only read of the file, so the part may take all of what a run holds.
+    let read = input.read_part(part, 1);
+    if let Ok(read) = &read {
+        read.used();
+    }
+    Ground { read: read.map(Some), notes: run.end().into_iter().map(|r| r.note).collect() }
+}
+
+/// [`ground_along`]'s read of a layer read in place from a file, made by the desktop app on a
+/// thread of its own before `command` runs on its window thread: `None` where there is no part of
+/// a file to read ([`ground_part`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ground_ahead(input: Input, along: Along, command: &'static str) -> Option<super::reads::ReadWork> {
+    let part = ground_part(&input, &along)?;
+    let key = ground_key(&input, &along, command);
+    Some(super::reads::ahead(command, key, move || read_ground(&input, part)))
+}
+
+/// The ground a command reads along lines (Line Of Sight, the profiles), `along` them (#4597). A
+/// layer read in place from a file on this computer has the part of its file under their box read
+/// ([`ground_part`]), at the finest level a run can hold, as the tools that make a
+/// raster read it: read before the command when the app prepared it ([`ground_ahead`]), else as it
+/// runs, except on the app's window thread, which doesn't wait for a file. There, and for any other
+/// layer, where the file isn't there now and where the lines go round the raster's edge
+/// ([`goes_round`]), the raster the layer holds. Ground read coarser than its raster, an overview
+/// the layer holds or a level of its file, is said by `command` under
+/// [`rustgis_data::loss::LossCode::ApproximatedOverview`], with the size read and the raster's, as
+/// are values rounded as the file was read.
+pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, command: &str) -> Result<Read, String> {
+    let held = &input.held;
+    let full = held.overview;
+    // The browser has no files to read by path.
+    #[cfg(target_arch = "wasm32")]
+    let _ = (along.extent, along.round, along.several);
+    #[cfg(target_arch = "wasm32")]
+    let why = "";
+    // Why the raster the layer holds is read and not its file, when it has one.
+    #[cfg(not(target_arch = "wasm32"))]
+    let why = if let Some(part) = ground_part(input, along) {
+        let on_window = s.statistics_window_thread == Some(std::thread::current().id());
+        let ready = super::reads::take::<Ground>(s, &ground_key(input, along, command));
+        match ready.or_else(|| (!on_window).then(|| read_ground(input, part))) {
+            Some(Ground { read, notes }) => {
+                if let Some(read) = read? {
+                    // A level coarser than the file's is a loss here, not a note as a made raster's
+                    // is: a line can miss what is narrower than its cells.
+                    let (levels, losses) = super::gp::tiled_read_said(&notes, "its");
+                    for level in levels {
+                        s.notify_loss(
+                            rustgis_data::loss::LossCode::ApproximatedOverview,
+                            format!("{command}: {level}, so ground narrower than a cell of it can be missed").into(),
+                        );
+                    }
+                    for lost in losses {
+                        s.notify_loss(lost.code, format!("{command}: {}", lost.text).into());
+                    }
+                    return Ok(read);
+                }
+                ", as its file isn't there now"
+            }
+            None => ", as the app's window doesn't wait for its file",
+        }
+    } else if input.file.is_some() && goes_round(input, along) {
+        if along.several {
+            ", as the lines are read together and the part of its file holding them all would go across 180° or the raster's edge, where it stops"
+        } else {
+            ", as the line crosses 180° or lies at or past the raster's edge, where a part of its file stops"
+        }
+    } else {
+        ""
+    };
+    if let Some((fw, fh)) = full {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedOverview,
+            format!(
+                "{command}: {} read at the {} × {} overview the layer holds, not its {fw} × {fh} raster{why}, so ground narrower than a cell of it can be missed",
+                input.layer_name, held.width, held.height
+            )
+            .into(),
+        );
+    }
+    Ok(Read {
+        raster: held.clone(),
+        _count: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        place: None,
+    })
 }
 
 /// A raster a command's work reads ([`Input::read`]), counted in
@@ -574,16 +761,20 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let revision = pam::Revision::of(&dest)
-                    .map_err(|e| format!("{path}: could not check for an .aux.xml sidecar ({e}). Choose another output name and retry"))?;
+                let revision = pam::Revision::of(&dest).map_err(|e| {
+                    let error = super::exports::io_error(&e, &path);
+                    format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry")
+                })?;
                 if revision != pam::Revision::embedded_only() {
                     return Err(format!(
                         "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
                     ));
                 }
             }
-            file.commit()
-                .map_err(|e| if said.is_empty() { format!("{path}: {e}") } else { format!("{path}: {e} ({})", said.join("; ")) })?;
+            file.commit().map_err(|e| {
+                let error = super::exports::io_error(&e, &path);
+                if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
+            })?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
             layer
@@ -1463,10 +1654,13 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
     let (project, trusted) = (s.project.clone(), s.trusted_models.clone());
     let readers = s.undo_memory.readers();
     let retained = readers.retain(crate::undo_memory::allocations(&project));
+    // The copy takes and keeps the session's whole reads: a model's tools read a layer once.
+    let kept_read = s.kept_read.clone();
     // The copy follows the extensions turned on or off here (#1752).
     let extensions = s.extensions().clone();
     let (view_size, active_layer, opened, p) = (s.view_size, s.active_layer, s.opened, p.clone());
     let point_scale = s.point_scale();
+    let packages = s.packages_folder.clone();
     let selection_intent = s.selection_intent;
     let (selection_sequence, similar_selected) = (s.selection_sequence.clone(), s.similar_selected);
     // Reserve before the worker starts: its inner reads belong to this admission, even when
@@ -1483,6 +1677,8 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
         copy.view_size = view_size;
         // A zoom to one point on the copy goes where it goes here (Settings › Zoom › Point Scale).
         let _ = copy.set_point_scale(point_scale);
+        // A package a script opens unpacks where it does here.
+        copy.set_packages_folder(packages);
         copy.active_layer = active_layer;
         copy.opened = opened;
         copy.selection_intent = selection_intent;
@@ -1493,6 +1689,7 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
         // process holds (#2431): it neither measures nor adds them again.
         copy.undo_memory.memory = None;
         copy.undo_memory.use_readers(readers);
+        copy.kept_read = kept_read;
         copy.sync_policy_generation();
         copy.tools_ahead = Some(super::gp::Ahead::Recording(Vec::new()));
         copy.files_ahead = Some(super::gp::FilesAhead::Recording(Vec::new()));
@@ -1736,7 +1933,8 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
         let mut params = st.params.clone();
         wire(&mut params, &outputs, i, 0)?;
         let before = s.project.gp_history.len();
-        let r = super::gp::run_step(s, &st.tool, &params).map_err(|e| format!("step {} ({}): {e}", i + 1, st.tool))?;
+        let r =
+            super::gp::run_step(s, &st.tool, &params).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.tool)))?;
         // Said once for the run; a failing step's error names its own keys already.
         if let Some(said) = rustgis_analysis::resolve_published(&st.tool).and_then(|r| super::gp::ignored_params(r.spec(), &params)) {
             ignored.push(said);
@@ -1792,31 +1990,20 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
     }
     let mut out = Vec::new();
     for (n, id, params) in lines {
-        let spec = *s.registry.get(&id).ok_or_else(|| format!("line {n}: unknown command '{id}'"))?;
-        let (mutates, label) = (spec.mutates, spec.label);
+        let spec = *s.registry.get(&id).ok_or_else(|| {
+            ErrorCode::UnknownCommand.message(format!("line {n}: unknown command '{}'", crate::project_log::log_identifier(&id)))
+        })?;
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
         // the run here runs the rest.
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) && !runs_on_a_copy(s, &id, &params) {
             return Err(super::gp::NOT_AHEAD.into());
         }
-        // As when typed directly, a line naming a layer is checked against that layer.
-        if params.get("layer").is_some()
-            && let Ok(lid) = s.layer_id(&params)
-        {
-            s.active_layer = Some(lid);
-        }
-        // And a line naming a standalone table, against that table.
-        let (blocked, table) = s.check_conditions(&spec, &params);
-        if let Some(why) = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
-            return Err(format!("line {n}: {id}: {why}"));
-        }
-        // As Session::run does: an edit to a layer read in place would be lost at its next read
-        // (an edit of a table edits no layer).
-        if let Some(e) = s.streamed_edit(&id, mutates, label, if table.is_some() { None } else { s.active_layer }) {
-            return Err(format!("line {n}: {e}"));
-        }
-        let op = s.authorize(&id, &params).map_err(|e| format!("line {n} ({id}): {e}"))?;
+        s.composite_conditions(&spec, &params)
+            .map_err(|error| ErrorCode::with_context(&error, format!("line {n}: {}", crate::project_log::log_identifier(&id))))?;
+        let op = s
+            .authorize(&id, &params)
+            .map_err(|e| ErrorCode::with_context(&e, format!("line {n} ({})", crate::project_log::log_identifier(&id))))?;
         let invoke = |s: &mut Session| steps_of(s, |s| s.invoke(op, crate::policy::Txn::Shared));
         #[cfg(not(target_arch = "wasm32"))]
         let r = if super::edit::table_edit_in_background(&id).is_some() && params.get("table").is_some_and(|t| !t.is_null()) {
@@ -1826,7 +2013,7 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         };
         #[cfg(target_arch = "wasm32")]
         let r = invoke(s);
-        let r = r.map_err(|e| format!("line {n}: {id}: {e}"))?;
+        let r = r.map_err(|e| ErrorCode::with_context(&e, format!("line {n}: {}", crate::project_log::log_identifier(&id))))?;
         out.push(json!({"line": n, "command": id, "result": r}));
     }
     // An undo step only when a line edited ([`Session::shared_step`]); run inside a task, the
@@ -1875,7 +2062,7 @@ pub fn script_commands(script: &str) -> Result<Vec<(usize, String, Value)>, Stri
 /// doesn't read, the column of its error in the line (1-based, in characters, as an editor counts).
 /// `None` for an error that names no line of `script`. The Script pane marks the line and goes to
 /// it (#2815). It reads the `line {n}` that `run_script`'s and [`script_commands`]' stops at a line
-/// start with, rather than the run returning the line apart, which would change the error type
+/// start with (or put after a coded primary paragraph), rather than returning a separate line, which would change the error type
 /// every caller of a command shares; `a_scripts_error_says_where_it_stopped` pins the stops that start
 /// with a line (except the `check_prepared_prefix` refusal) and the line cap.
 /// Of the stops of a run of a script's lines, three name no line, so they leave no mark: the line
@@ -1883,6 +2070,13 @@ pub fn script_commands(script: &str) -> Result<Vec<(usize, String, Value)>, Stri
 /// under its permissions. The refusal of `check_prepared_prefix`, from a run ahead or the run that
 /// uses it, does name its line and is marked like any other stop.
 pub fn script_error_at(script: &str, error: &str) -> Option<(usize, Option<usize>)> {
+    // Coded primary summaries keep the script wrapper at the start of technical context.
+    let error = if ErrorCode::from_message(error).is_some() {
+        let body = error.split_once("] ")?.1;
+        if body.starts_with("line ") { body } else { body.split_once("\n\n")?.1 }
+    } else {
+        error
+    };
     let rest = error.strip_prefix("line ")?;
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if !rest[digits..].starts_with([':', ' ']) {
@@ -2023,7 +2217,8 @@ fn read_target(t: Option<&Input>) -> Result<Option<Read>, String> {
     let Some(t) = t else { return Ok(None) };
     let t = t.read()?;
     if t.width as usize * t.height as usize > rasterops::max_pixels() {
-        return Err(format!("the target grid is larger than this computer's {} cells", rasterops::max_pixels()));
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
+            .message(format!("the target grid is larger than this computer's {} cells", rasterops::max_pixels())));
     }
     Ok(Some(t))
 }
@@ -2100,8 +2295,10 @@ fn band_math_plan(s: &Session, p: &Value, src: &Input) -> Result<Option<BandMath
     Ok(Some(BandMathPlan { primary_name: src.layer_name.clone(), primary_bands, extras, resampling }))
 }
 
-fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
-    a.width == b.width && a.height == b.height && a.transform == b.transform && a.crs == b.crs
+/// What an `approximated.resampled` notice says of `layer` resampled onto `primary`'s grid by
+/// `method` (its id: `nearest`, `bilinear`…).
+pub(crate) fn resampled_note(layer: &str, primary: &str, method: &str) -> String {
+    format!("{layer} resampled onto {primary}'s grid, {method}")
 }
 
 /// Takes band `band` out of `projected` (made by `warp::project_values` onto `Grid::of(primary)`,
@@ -2156,7 +2353,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
     let mut loaded: Vec<(String, Read, Vec<usize>, bool)> = Vec::with_capacity(plan.extras.len());
     for layer in &plan.extras {
         let read = layer.input.read()?;
-        let same = same_raster_grid(&read, src);
+        let same = rasterops::same_grid(&read, src);
         loaded.push((layer.input.layer_name.clone(), read, layer.bands.clone(), same));
     }
     let any_resampled = loaded.iter().any(|(_, _, _, same)| !*same);
@@ -2182,7 +2379,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
                 src.width, src.height
             ));
         }
-        src.require_coordinates()?;
+        src.require_coordinates_coded()?;
     }
     let grid = rustgis_analysis::warp::Grid::of(src);
     let flip_x = src.transform.pixel_width < 0.0;
@@ -2210,7 +2407,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
         // `project_values` leaves every cell without a value NaN: a resampled value equal to the
         // source's no-data marker (one bilinear made) is a value.
         let nodata = None;
-        remaps.resampled.push(format!("{layer_name} resampled onto {}'s grid, {}", plan.primary_name, used.id()));
+        remaps.resampled.push(resampled_note(&layer_name, &plan.primary_name, used.id()));
         storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
     }
     Ok(storage)
@@ -2511,7 +2708,7 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
                             core[3].saturating_add(halo).min(input.height as usize),
                         ];
                         let pixels = apply_function(input, st, None, &[], &mut remaps, Some(ground), Some((kept, halo > 0)))
-                            .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
+                            .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, func(st))))?;
                         cur = Some(derive_function(input, &input.name, st, pixels)?);
                     }
                     met.borrow_mut().add(remaps);
@@ -2532,10 +2729,10 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut remaps = Remaps::default();
         for (i, (st, target)) in steps.iter().zip(&targets).enumerate() {
             let f = func(st);
-            let target = read_target(target.as_ref()).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+            let target = read_target(target.as_ref()).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
             let input = cur.as_ref().unwrap_or(&src);
             let pixels = apply_function(input, st, target.as_deref(), &[], &mut remaps, None, None)
-                .map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+                .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, st, pixels)?;
             cur = Some(next);
@@ -2739,15 +2936,39 @@ fn metres_apart(m: f64) -> String {
     }
 }
 
-/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster's held pixels,
-/// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
-/// in place from a file is read from the overview it holds.
+/// [`line_of_sight`]'s read of a layer read in place from a file, made before it runs on the app's
+/// window thread ([`ground_ahead`]): `None` for any other layer, and in the browser.
+fn line_of_sight_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = raster_of(s, super::imagery::raster_name(s.map(), p).ok()?).ok()?;
+        let (a, b2) = (point(p, "from").ok()?, point(p, "to").ok()?);
+        ground_ahead(input, Along::of(&[&[a, b2]]), "Line Of Sight")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, p);
+        None
+    }
+}
+
+/// Whether the desktop app reads a file before `analysis.lineOfSight` with `p` ([`line_of_sight_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn line_of_sight_reads_ahead(s: &Session, p: &Value) -> bool {
+    line_of_sight_ahead(s, p).is_some()
+}
+
+/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster, split where it
+/// turns visible or hidden, with its profile. A layer read in place from a file has the part of its
+/// file under the line read ([`ground_along`]), before the command when the app runs it; without
+/// that read, on the app's window thread, the overview the layer holds, said (#4597).
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
-    let (dem, dem_name) = (input.held, input.layer_name);
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
-    let band = band_of(p, &dem)?;
+    let band = band_of(p, input.held())?;
+    let dem = ground_along(s, &input, &Along::of(&[&[a, b2]]), "Line Of Sight")?;
+    let dem_name = input.layer_name.clone();
     let (seen, prof) =
         rasterops::line_of_sight(&dem, band, a, b2, f(p, "observerHeight").unwrap_or(1.7), f(p, "targetHeight").unwrap_or(0.0), 400)
             .ok_or("the observer is outside the raster or on no-data")?;
@@ -2762,26 +2983,37 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
     // meridian on the equator) has no ground there, so it counts as hidden, and the points along
     // it can't be measured on the grid: said too.
-    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
-        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+    let on_grid = rasterops::cells_on_path(&dem, &pts);
+    // Points off the raster or on no-data count as hidden, and that is said (#4593): in one notice
+    // with what is said of the points' spacing.
+    let none = prof.iter().filter(|p| p.2.is_none()).count();
+    let no_ground = (none > 0 && on_grid.is_some()).then(|| {
+        format!(
+            "{none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
+            prof.len()
+        )
+    });
+    let spacing = on_grid.map_or_else(|| Some(format!(
+        "part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart, and {none} of them have no ground, any off the raster or on no-data among them",
         prof.len()
     )), |(cells, widest)| {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(
-                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
+                "the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
                 metres_apart(apart)
             ))
         } else {
             (widest > 1.01).then(|| {
                 format!(
-                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                    "Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
                 )
             })
         }
     });
-    if let Some(said) = said {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    let said: Vec<String> = no_ground.into_iter().chain(spacing).collect();
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, format!("{dem_name}: {}", said.join("; ")).into());
     }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);
@@ -2895,8 +3127,28 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             if crs == Crs::LonLat { "degrees".to_string() } else { format!("{}'s units", crs.label()) }
         )
     });
-    let power = f(p, "power").unwrap_or(2.0).clamp(0.5, 10.0);
-    let neighbors = p.get("neighbors").and_then(Value::as_u64).unwrap_or(12).max(1) as usize;
+    const MIN_POWER: f64 = 0.5;
+    const MAX_POWER: f64 = 10.0;
+    const MAX_NEIGHBORS: usize = 32;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let (power, clamped_power) = match given("power") {
+        Some(_) => {
+            let given = f(p, "power").ok_or("power must be a number (0.5 to 10)")?;
+            let given = if given == 0.0 { 0.0 } else { given };
+            let kept = given.clamp(MIN_POWER, MAX_POWER);
+            (kept, (kept != given).then_some((given, kept)))
+        }
+        None => (2.0, None),
+    };
+    let (neighbors, clamped_neighbors) = match given("neighbors") {
+        Some(v) => {
+            let asked = super::whole_u64(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("neighbors must be a whole number from 1 to {MAX_NEIGHBORS}"))?;
+            if asked > MAX_NEIGHBORS as u64 { (MAX_NEIGHBORS, Some(asked)) } else { (asked as usize, None) }
+        }
+        None => (12, None),
+    };
     Ok(Box::new(move || {
         // Off the window's thread: the points, and the grid they set, in the system.
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
@@ -2909,7 +3161,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             None => {
                 let mut e = Extent::EMPTY;
                 pts.iter().for_each(|(c, _)| e.expand(*c));
-                e.padded(0.05, rustgis_analysis::min_pad(crs))
+                rustgis_analysis::padded_around(&e, crs)
             }
         };
         let cell = given_cell.unwrap_or((e.width().max(e.height()) / 300.0).max(1e-5));
@@ -2936,8 +3188,25 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
         rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
-        let m = made(rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?, None)?;
-        if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
+        // The environment's extent cut at Web Mercator's limit is said with the surface's own
+        // notes, such as rows left out past a pole, as it is added (#4592); one wholly past it is
+        // refused before the surface is made.
+        let cut = env_extent
+            .map(|e| rustgis_analysis::mercator_cut("the environment's extent", e.min_y, e.max_y, crs))
+            .transpose()
+            .map_err(left_out)?
+            .flatten();
+        let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
+        r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
+        let m = made(r, None)?;
+        if no_point == 0
+            && no_value == 0
+            && beyond_note.is_none()
+            && crs_note.is_none()
+            && cell_note.is_none()
+            && clamped_power.is_none()
+            && clamped_neighbors.is_none()
+        {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
@@ -2966,6 +3235,34 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             if let Some(note) = cell_note {
                 s.notify(note, false);
+            }
+            if let Some((asked, used)) = clamped_power {
+                let key = if asked > MAX_POWER {
+                    "Geostatistical Wizard: power {asked} is above the most it takes ({min} to {max}): using {used}"
+                } else {
+                    "Geostatistical Wizard: power {asked} is below the least it takes ({min} to {max}): using {used}"
+                };
+                s.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        key,
+                        [
+                            ("asked", asked.to_string().into()),
+                            ("min", MIN_POWER.to_string().into()),
+                            ("max", MAX_POWER.to_string().into()),
+                            ("used", used.to_string().into()),
+                        ],
+                    ),
+                    false,
+                );
+            }
+            if let Some(asked) = clamped_neighbors {
+                s.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        "Geostatistical Wizard: neighbors {asked} is above the most it takes (1 to {max}): using at most {max}",
+                        [("asked", asked.to_string().into()), ("max", MAX_NEIGHBORS.to_string().into())],
+                    ),
+                    false,
+                );
             }
         });
         Ok(Made { then: Some(then), ..m })
@@ -3281,16 +3578,41 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
     }
 }
 
-/// Histograms and correlations over All resident rows, independent of map filters/selection.
+/// Histograms and correlations over the rows the layer's definition query keeps (#4518), read
+/// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
+/// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
+/// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    if l.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
         return Err("the layer has no numeric fields".into());
     }
     let bins = p.get("bins").and_then(Value::as_u64).unwrap_or(10).clamp(2, 100) as usize;
-    let cols: Vec<Vec<Option<f64>>> =
-        fields.iter().map(|fi| (0..ds.features.len()).map(|r| ds.value(r, *fi).as_f64().filter(|v| v.is_finite())).collect()).collect();
+    let total_rows = ds.features.len();
+    let (has_query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
+        Ok(query) => (query.is_filtered(), None),
+        Err(error) => (false, Some(error)),
+    };
+    let kept = if has_query { l.query_rows(ds) } else { None };
+    let mut hidden = 0usize;
+    let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    for r in 0..total_rows {
+        if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
+            hidden += 1;
+            continue;
+        }
+        for (fi, col) in fields.iter().zip(&mut cols) {
+            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        }
+    }
+    let kept_rows = total_rows.saturating_sub(hidden);
+    let field_names: Vec<String> = fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect();
     let hist: Vec<Value> = fields
         .iter()
         .zip(&cols)
@@ -3319,9 +3641,43 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
-    Ok(
-        json!({"histograms": hist, "fields": fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect::<Vec<_>>(), "correlation": matrix}),
-    )
+    let layer_name = l.name.clone();
+    if let Some(error) = query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+        }
+    }
+    if hidden > 0 {
+        use crate::notice_text::NoticeText;
+        let (template, fields_arg) = if field_names.len() <= 3 {
+            (
+                "{layer}: the exploration of {fields} leaves out the {count} feature(s) its definition query hides",
+                field_names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", "),
+            )
+        } else {
+            (
+                "{layer}: the exploration of {fields} fields leaves out the {count} feature(s) its definition query hides",
+                field_names.len().to_string(),
+            )
+        };
+        s.notify_text(
+            NoticeText::format(
+                template,
+                [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
+            ),
+            false,
+        );
+    }
+    Ok(json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    }))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer

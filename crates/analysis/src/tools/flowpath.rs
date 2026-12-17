@@ -290,10 +290,10 @@ fn retained_bytes(flowpaths: usize, vertices: usize, rows: usize) -> u64 {
 /// `memory::planned`), with a way out.
 fn within_budget(bytes: u64, limit: usize) -> Result<(), String> {
     if bytes > limit as u64 {
-        return Err(format!(
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
             "the segments of these flowpaths would take {} MB, more than this computer can give now: select fewer flowpaths, or split the layer",
             bytes >> 20
-        ));
+        )));
     }
     Ok(())
 }
@@ -312,7 +312,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         return Err("choose an elevation raster".into());
     }
     let r = inp.raster(raster).ok_or_else(|| format!("no raster layer named '{raster}'"))?.raster;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let bands = zonal_bands(p.get("band").unwrap_or(&Json::Null), r.band_count())?;
     let [band] = bands.as_slice() else { return Err("choose one band of elevations".into()) };
     if p.get("basins").is_some_and(|v| !v.is_string() && !v.is_null()) {
@@ -769,6 +769,7 @@ mod tests {
         let bytes = retained_bytes(100_000, 10_000_000, 3);
         assert!(bytes > 400 << 20, "{bytes}");
         let e = within_budget(bytes, 256 << 20).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&e), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
         assert!(e.contains("select fewer flowpaths"), "{e}");
         assert!(within_budget(retained_bytes(10, 1000, 3), 256 << 20).is_ok());
     }

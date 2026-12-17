@@ -303,6 +303,67 @@ To keep the classification, edit a class's colour in the Symbology pane instead.
 fill and outline are independent: changing its fill leaves its outline intact.
 For raster renderers and band stretches, see [Rasters](data.md#rasters).
 
+### Merge features
+
+**Merge features** in the Symbology pane draws a polygon or line layer's features of each class as
+one: neighbouring polygons as one shape, without the outlines between them, and lines joined end to
+end where exactly two of them meet, so a dash pattern or markers run on along the joined line (where
+three or more lines meet, they stay apart). Under Single Symbol the whole layer is one class; under
+Unique Values or Graduated Colors each class merges on its own, so the outline between two classes
+stays. Selection, identify, labels and editing keep the features themselves; the merge only changes
+what is drawn, on the map and in exports and print layouts. A merge is made once for the features
+shown and kept while they, the map and the symbology stay the same, so panning doesn't make it
+again, nor does changing a class's colour or width (with View Clipping set, the features drawn
+change as the view moves, so it is made again). Zooming far enough to change the detail drawn thins
+the merge kept rather than making it again. It is made on the drawing's own pass, at full detail,
+classes side by side on as many threads as RustGIS's thread setting allows: a class of some 76,000
+buildings takes about half a second, so the map stops for that moment. A layer with more vertices
+than memory allows merging draws its features apart; filter or clip it to fewer features to merge
+them.
+
+Features styled one by one don't merge: while symbols by expression, sizes by a field or
+Proportional Symbols apply, or the layer is extruded, the setting is kept but the features are drawn
+apart, and the pane says so. A layer read in place from its file draws its features apart, as it
+reads them a batch and a view at a time, and so does the globe; the pane says those too. In each of
+these cases a notice says so
+([`approximated.merged-features`](loss-codes.md#approximated.merged-features)), and **Load All
+Features** loads a layer read in place so it merges. Labels keep clear of each feature as they do
+with the setting off, not of the merged shape. A class's points, in a layer that holds more than one
+kind of geometry, draw as they are; its polygons and its lines merge apart. A project with a merged
+layer records it (`features-merged`), so a RustGIS release that can't draw it refuses the project
+rather than drawing every outline. By command:
+
+```text
+layer.mergeFeatures={"layer":"Parcels","on":true}
+```
+
+### Fill outside
+
+**Fill outside** in the Symbology pane fills a polygon layer's map outside its polygons rather than
+the polygons themselves, for a mask around a study area: each class's polygons are cut out of the
+view, and the rest of it is filled with the class's symbol, its fill, patterns and effects. The
+fill reaches the edges of the view, of an export and of a print layout's map, turned or not. Each
+feature keeps its outline; with **Merge features** on as well, the polygons of a class are merged
+first and only the merged edges are outlined. As QGIS draws it, a hole in a polygon is outside it
+and filled, and so is where two polygons of a class overlap, unless the layer merges them. Under
+Single Symbol the layer is filled even with none of its polygons in view; under Unique Values or
+Graduated Colors a class is filled while one of its polygons is in view, each class over the one
+before it in the class list, so a class shows only inside the polygons of the classes after it.
+Selection, identify, labels and editing keep the polygons themselves.
+
+As with merging, a layer styled feature by feature (symbols by expression, sizes by a field,
+Proportional Symbols) or extruded draws its polygons filled, the setting kept, and so do a layer
+read in place from its file and the globe; the pane says so, and a notice
+([`approximated.polygons-inverted`](loss-codes.md#approximated.polygons-inverted)). The rings cut
+out of the view are copied for each drawing: a layer whose rings in view have more vertices than
+memory allows copying draws its polygons filled too; zoom in, or filter or clip it. A project with
+such a layer records it (`polygons-inverted`), so a RustGIS release that can't draw it refuses the
+project rather than filling the study area itself. By command:
+
+```text
+layer.invertPolygons={"layer":"Study area","on":true}
+```
+
 ### Edit a class
 
 With Unique Values or Graduated Colors — and on rasters drawn with Unique Values, Colormap or
@@ -845,12 +906,27 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Weight** (Labeling pane › Position): where labels compete for a place, the heavier class's
   label wins, whatever its layer's place in the list, as QGIS's label priority (0 to 10, 5 to
   start with). Between equal weights the layer above wins, then the class listed first, then the
-  bigger polygon; labels moved by hand still come before all of them. So the rivers' names can
-  win over the towns' without moving the river layer above them, which would change what draws
-  on top (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
+  class's **Priority field**, then the bigger polygon; labels moved by hand still come before all
+  of them. So the rivers' names can win over the towns' without moving the river layer above
+  them, which would change what draws on top
+  (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
-- **Obstacle weight** (Labeling pane › Position, under Weight, for a layer with points, lines or
-  polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
+- **Priority field** (Labeling pane › Position, under Weight): where labels of one class compete for
+  a place, the feature with the higher value in this numeric field wins, whatever the order of the
+  rows and the length of the names, so a big city's name comes before its smaller neighbours'.
+  **Lowest value first** turns the order round, as for a road class where 1 is the main road. A
+  feature with no value, or one that is no number, comes after those with one (true and false count
+  as 1 and 0, so `"capital = 1"` puts the capitals first). It ranks the labels
+  of one class only, after the weights, the layers' order and the classes' order: values of two
+  layers or two classes are never compared. It leaves no label out: a name with room shows whatever
+  its value. A line's repeated labels share its value, so those of a higher line come before a lower
+  line's first (`labels.placement={"layer": "Cities", "priorityField": "pop_max"}`, with
+  `"priorityReversed": true` for the lowest first; the command also takes an expression, as
+  `"pop_max / area"`, and `null` is none). Delete Field removes a priority that read the field, and
+  a style or symbology put on a layer that can't rank by its priority leaves it out, each with a
+  notice; Convert To Annotation keeps none.
+- **Obstacle weight** (Labeling pane › Position, under Priority field, for a layer with points,
+  lines or polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
   with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one of
   them: it tries its other places where its class has them or its callout, else it is left out and
   shows in View Unplaced. A heavier label goes over them. A line counts as wide as its stroke,
@@ -909,12 +985,79 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   "removeDuplicates": 300}`; a number past 1 or 2000 is brought to it, with a notice; `false` or
   `null` turns it off).
 - **Callouts** (Labeling pane › Position): a label crowded off its spot moves to the nearest free
-  spot nearby, and a line is drawn from its feature to the text, as QGIS's callouts. **at most**
-  sets how long the line may be (5 to 500 points, 40 to start with): a label with no free spot
-  that close is left out, or drawn over the others with Show all labels. The line takes the
-  label's colour, over its halo. Labels along lines and labels with an icon aren't moved
-  (`labels.placement={"layer": "Cities", "callout": 60}`; `true` keeps the length, `false` turns
-  them off).
+  spot nearby, and a line is drawn from its feature to the text, as QGIS's callouts. The line aims
+  at the middle of the name and stops half a millimetre from its letters. Where it would cross
+  another label or be longer than **at most** allows, it goes to the nearest letter instead, and
+  where that won't do either, to the edge of the room round the name. A polygon's line starts at a
+  small dot on its label point, inside the polygon. A name with at least half of itself over its own
+  polygon gets no line. **at most** sets how long the line may be (5 to 500 points, 40 to start
+  with): a label with no free spot that close is left out, or drawn over the others with Show all
+  labels. The line takes the label's colour, over its halo. Labels along lines and labels with an
+  icon aren't moved (`labels.placement={"layer": "Cities", "callout": 60}`; `true` keeps the length,
+  `false` turns them off).
+- **Repel** (Labeling pane › Position › **Move crowded labels apart**): a point's or a polygon's
+  labels that crowd are moved apart together, as
+  R's ggrepel does in a plot, not one at a time. The labels are placed as usual first, callouts
+  included. Then the labels of classes that repel, whatever their layer, that were left out or put
+  at another of their positions, and those round them (also one a callout moved), start again at
+  their own places and are moved in steps. A label that overlaps another label, the point of another
+  labelled feature or an obstacle is pushed off it (of two labels, the heavier class's moves less),
+  and one that overlaps nothing is pulled back towards its own place. Labels of classes that don't
+  repel and labels moved by hand push but stay where they are. To keep the labels off the points of
+  a layer without labels, make it an obstacle (`obstacleWeight`). The result is used only where it
+  shows more of those labels than the usual placement did, and no label that placement showed is
+  lost. A line, in the label's colour, joins a label moved off its own place to its feature, drawn
+  as a callout's is. The dot it starts at on a polygon is kept clear of the other labels, as a point
+  is. That line takes room as the label does: where it would pass through another label's text, the
+  two are pushed apart (only the line's own label where the other stays), or its label goes back
+  where the usual placement had it, or is left out (a text that already covers the line's own
+  feature doesn't count; of the repelled ones, none ends over a polygon's dot). Two labels whose
+  lines cross swap sides where that brings them nearer their features; in a dense crowd some lines
+  may still cross each other. The lines of callouts stay where they are, and a label moved apart may
+  end over one. All these lines are drawn under all the labels' texts. The steps are counted, not
+  timed, and nothing is random, so the same map and view give the same labels; locked labels stay
+  where repel put them
+  (`labels.placement={"layer": "Cities", "repel": true}`; `false` or `null` turns it off).
+
+    The settings are given as an object, set over those the class has, or over the defaults; `true`
+    or an empty object turns repel on with those. These are the defaults, with lengths in points of
+    1/96 inch, as a symbol's. A value out of its range is refused:
+    `"repel": {"boxPadding": 2, "pointPadding": 1, "direction": "both", "maxOverlaps": 10, "minSegment": 4, "maxIterations": 2000, "breaks": 3}`.
+    The pane has three of them under the box while it is ticked: **Direction** (`direction`),
+    **Most lines** (`breaks`) and **Line from** (`minSegment`). The other four (`boxPadding`,
+    `pointPadding`, `maxOverlaps` and `maxIterations`) are set by command only, and the pane's
+    changes keep them. Turning repel off forgets them all: turned on again, it starts from the
+    defaults (Undo brings them back).
+
+    - **boxPadding** (0 to 50): the room two moved labels keep between them, besides their
+      clearances.
+    - **pointPadding** (0 to 50): more room a label keeps off the points of other labelled
+      features.
+    - **direction**: `"x"` or `"y"` moves the labels along that axis only, for a row or a column of
+      names.
+    - **maxOverlaps** (0 to 1000): a label crowded where it starts by more than this many others
+      (labels, points and parts of obstacles; a turned or curved label counts once for each piece
+      of it met) is left out, unless the usual placement showed it; `null` sets no limit.
+    - **minSegment** (0 to 500): how far the nearest edge of a moved label ends from its point (a
+      polygon's label point) before a line joins them. In a class with callouts the line is drawn
+      from 1 point away, and it may be longer than the callouts' longest.
+    - **maxIterations** (1 to 10,000): the most steps the labels are moved in.
+    - **breaks** (1 to 3): the most lines a name may be broken into; 1 keeps every name on one line.
+      As the labels are moved, a name takes two or three lines where that leaves it nearer its
+      feature or clear of others; it may go back to one line where there is room. It is broken at
+      its spaces, where the longest line has the fewest characters. A name without spaces (or with
+      no-break ones), and one Wrap already put on several lines, stays as it is, and none is broken
+      in the last 30 steps, which clear the overlaps left. **Line alignment** lines the lines up.
+
+    Labels along a line, turned, curved or moved by hand aren't moved apart, nor are those of a
+    class with Show all labels or Remove duplicates; a label made smaller or put on two lines to
+    fit stays as it was placed. At most 300 labels are moved together in a view. A notice counts
+    the labels that can't be moved for how they are drawn, and others the crowded labels past the
+    300, past the work one drawing allows, or whose feature is out of sight in a tilted view.
+    Breaking names into lines has a bound of its own: once it is spent, the names keep the lines
+    they have, and a notice counts the crowded ones left out that could still break
+    ([`approximated.label-repel`](loss-codes.md#approximated.label-repel)).
+
 - **Move Label** (Labeling tab › Label Placement): drag a label to where it should be, as with
   QGIS's Move Label tool. It stays there as the map moves (kept by its feature, in longitude and
   latitude, and saved with the project), is drawn whatever is under it, and the other labels keep
@@ -933,9 +1076,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   reports invalid, duplicate or excess moved-label entries that were ignored, callout lengths that
   were adjusted, label weights and obstacle weights that were not a whole number from 0 to 10,
   label clearances that were not a number from 0 to 100 points, label duplicate distances that
-  were not a number from 1 to 2000 points, and Show all labels settings that were not true or
-  false. A callout length given to `labels.placement` outside 5 to 500 points is brought within
-  range with a notice. Clean settings give no such notice.
+  were not a number from 1 to 2000 points, label priorities that did not read, and Show all labels
+  settings that were not true or false. A callout length given to `labels.placement` outside 5 to
+  500 points is brought within range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
   italic take the family's own bold and italic faces where it has them, of normal width where the
@@ -1109,8 +1252,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
   Each point is where the map places the label in the current view (its other places and
   callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
-  there), and the conversion says the scale. A label drawn on two lines to fit keeps that
-  break in `TEXT`, and one drawn smaller keeps that size in `SIZE` (before the
+  there), and the conversion says the scale. A label drawn on more lines to fit or by `repel`
+  keeps those breaks in `TEXT`, and one drawn smaller keeps that size in `SIZE` (before the
   layer's reference scale, which the annotation doesn't take). A label the
   view doesn't place stays at its feature's label point; a label moved by hand stays where it was
   put. A tilted view can't be converted from unless labels are paused. With labels locked, they
@@ -1133,6 +1276,22 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   of two), which can be some way from where the label was drawn: its angle, curve, repeats and
   distance from the line are left out, and the conversion says how many, and how many of them
   belong to a class that repeats along lines (each becomes one point).
+  A label the map draws a line from back to its feature (one a callout moved, or one moved by hand
+  in a class with callouts; not one along a line, which becomes a point at its line's middle
+  vertex and gets none) keeps that line: the annotation gets two number fields,
+  `FROM_X` and `FROM_Y`, holding the feature's place in longitude and latitude as the map drew it,
+  and its classes draw the line from there to the text, with the length and style of the class's
+  callouts at the conversion. The fields exist only when the map draws such a line, and are empty
+  for the other labels. When you move an annotation point by hand, the line stays on the feature and
+  its text end follows the text (a polygon's line is kept without its dot), and turning **Callouts**
+  off on the annotation hides the lines. The
+  conversion says how many labels keep their feature's place, and how many lines it couldn't keep
+  (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
+  capability: an older version refuses it instead of drawing the annotation without them. The lines
+  of labels moved apart by Repel are kept too: where their class has callouts off, the annotation's
+  are turned on at their shortest length (5 points), which a kept line may be longer than. As in any
+  class with callouts, a crowded label may then leave its point for a free spot, with a line of at
+  most that length back to its feature.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**

@@ -527,6 +527,16 @@ impl Crs {
     /// VN-2000 system: `VN-2000 / UTM zone 48N` (EPSG:3405), `… 49N` (EPSG:3406) or
     /// `VN-2000 / TM-3` (EPSG:5897, central meridian 105°). A bare `VN-2000` is ambiguous.
     pub fn parse(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, std::convert::identity)
+    }
+
+    /// Like [`Crs::parse`], with stable codes for malformed or ambiguous identifiers.
+    /// Unknown catalog entries, WKT/PROJ failures and registration limits remain unclassified.
+    pub fn parse_coded(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, |detail| crate::error::ErrorCode::InvalidCrs.message(detail))
+    }
+
+    fn parse_impl(text: &str, invalid: impl Fn(String) -> String) -> Result<Crs, String> {
         let t = text.trim();
         if t.contains('[') {
             return super::wkt::crs_from_wkt(t);
@@ -554,7 +564,7 @@ impl Crs {
             return Ok(Crs::LonLat);
         }
         if is_bare_vn2000(t) {
-            return Err(bare_vn2000_error(t));
+            return Err(invalid(bare_vn2000_error(t)));
         }
         if squash(t).starts_with("VN2000") {
             return vn2000_epsg(t).and_then(|c| Crs::from_epsg(c.into())).ok_or_else(|| format!("unknown coordinate system '{t}'"));
@@ -567,7 +577,7 @@ impl Crs {
             let c = Some(n)
                 .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|n| n.parse::<u32>().ok())
-                .ok_or_else(|| format!("'{t}': an ESRI code is a number, such as ESRI:102033"))?;
+                .ok_or_else(|| invalid(format!("'{t}': an ESRI code is a number, such as ESRI:102033")))?;
             return esri_crs(c).ok_or_else(|| format!("unknown coordinate system ESRI:{c}"));
         }
         let known = t.chars().all(|c| c.is_ascii_digit()) || up.contains("EPSG");
@@ -576,7 +586,7 @@ impl Crs {
             Ok(c) if known => Crs::from_epsg(c)
                 .or_else(|| (t.bytes().all(|b| b.is_ascii_digit()) && bare_number_is_esri(c)).then(|| esri_crs(c)).flatten())
                 .ok_or_else(|| format!("unknown coordinate system EPSG:{c}")),
-            _ => Err(format!("'{t}': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string")),
+            _ => Err(invalid(format!("'{t}': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string"))),
         }
     }
 
@@ -613,6 +623,16 @@ impl Crs {
             Crs::WebMercator => false,
             Crs::Epsg(c) => epsg_proj4(c).is_some_and(geographic_def),
             Crs::Custom(_) => self.custom_def().is_some_and(|d| geographic_def(&d.proj4)),
+        }
+    }
+
+    /// Degrees per unit of a geographic system's coordinates: 1 for one in degrees, 0.9 for one
+    /// held in grads (100 to a right angle); 1 for a system that isn't geographic or whose
+    /// conversion can't be made.
+    pub fn degrees_per_unit(self) -> f64 {
+        match self.transformer().map(|t| t.kind) {
+            Ok(Kind::Terrio(live)) => live.first.unit,
+            _ => 1.0,
         }
     }
 
@@ -973,7 +993,7 @@ pub(crate) fn places_as_wkt(proj4: &str, wkt: &str) -> bool {
     let (Ok(by_def), Ok(by_wkt)) = (transformer_of(proj4), transformer_of_wkt(wkt)) else { return false };
     // Where its data are: the centre of its geographic system's area of use (a datum's
     // transformations are chosen by place), else the projection's centre.
-    let area = terrio_crs::SpatialRef::from_wkt(wkt).geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre);
+    let area = super::wkt::spatial_ref_of_wkt(wkt).geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre);
     let centre = area.unwrap_or_else(|| by_wkt.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0)));
     let mut compared = false;
     for (dx, dy) in [(0.0, 0.0), (2.0, 2.0), (-2.0, -2.0), (3.0, -1.0), (-1.0, 3.0)] {
@@ -1014,7 +1034,7 @@ pub fn transformer_of_wkt(wkt: &str) -> Result<Transformer, String> {
 
 /// [`transformer_of_wkt`]'s transformer, built.
 fn build_wkt(wkt: &str) -> Result<Transformer, String> {
-    build_sr(&terrio_crs::SpatialRef::from_wkt(wkt))
+    build_sr(&super::wkt::spatial_ref_of_wkt(wkt))
 }
 
 /// The transformer of an EPSG code, from terrio-crs's EPSG catalog, which transforms the code's
@@ -1594,7 +1614,7 @@ pub fn area_of_use(crs: Crs) -> Option<Coord> {
         Crs::Custom(_) => {
             let d = crs.custom_def()?;
             let sr = match &d.wkt {
-                Some(w) => terrio_crs::SpatialRef::from_wkt(w),
+                Some(w) => super::wkt::spatial_ref_of_wkt(w),
                 None => terrio_crs::SpatialRef::from_proj4(&format!("{} +type=crs", d.proj4)).ok()?,
             };
             sr.geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre)
@@ -2642,7 +2662,7 @@ impl Transformer {
             Ok(p) => p,
             Err(e) if !sr.is_earth() => {
                 let own = sr.geographic_wkt().ok_or(e)?;
-                pair(&terrio_crs::SpatialRef::from_wkt(&own))?
+                pair(&super::wkt::spatial_ref_of_wkt(&own))?
             }
             Err(e) => return Err(e),
         };
@@ -2655,7 +2675,7 @@ impl Transformer {
         let own = (!geographic && !own_shift)
             .then(|| sr.geographic_wkt())
             .flatten()
-            .map(|g| own_geographic(sr).unwrap_or_else(|| terrio_crs::SpatialRef::from_wkt(&g)))
+            .map(|g| own_geographic(sr).unwrap_or_else(|| super::wkt::spatial_ref_of_wkt(&g)))
             .filter(|g| !g.same_as(&wgs84))
             .and_then(|g| {
                 let unproject = terrio_crs::Transformer::new(sr, &g).ok()?.with_warning_handler(record_warning);
@@ -2900,6 +2920,19 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text refused for a vertical system after its own takes no room among the systems kept: that
+    /// is seen before the system is read (#4785).
+    #[test]
+    fn a_refused_vertical_system_keeps_no_custom_system() {
+        let kept = || custom_table().lock().unwrap().iter().filter(|d| d.proj4.contains("123457")).count();
+        let grid = r#"PROJCS["Refused",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",123457.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.5],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let heights = format!(r#"{grid},VERTCS["h",VDATUM["d"],UNIT["Meter",1.0]]"#);
+        assert!(super::super::wkt::read_wkt(&heights).is_err());
+        assert_eq!(kept(), 0);
+        assert!(super::super::wkt::read_wkt_noted(&heights).is_ok());
+        assert_eq!(kept(), 1);
+    }
 
     /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the
     /// start of a body and cuts the notice at (#4220).

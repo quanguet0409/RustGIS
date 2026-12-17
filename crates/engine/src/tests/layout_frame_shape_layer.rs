@@ -12,7 +12,7 @@ fn shape_of(s: &Session, id: u32) -> FrameShape {
 }
 
 fn layer_shape(layer: &str, filter: Option<&str>) -> FrameShape {
-    FrameShape::Layer { layer: layer.into(), filter: filter.map(str::to_string) }
+    FrameShape::Layer { layer: layer.into(), filter: filter.map(str::to_string), buffer: 0.0 }
 }
 
 /// The world sample with a blank layout.
@@ -47,6 +47,27 @@ fn a_frame_takes_its_shape_from_a_layer_by_script() {
     let text = s.run("layout.addElement", &json!({"kind": "text"})).unwrap()["element"].as_u64().unwrap();
     let refused = s.run("layout.update", &json!({"element": text, "shape": {"layer": "Countries"}})).unwrap_err();
     assert!(refused.contains("only map frames have a shape"), "{refused}");
+}
+
+/// A buffer in millimetres on the page, either way, goes with the shape and comes back with Undo;
+/// one past the widest, or that isn't a number, is refused.
+#[test]
+fn a_frame_shapes_buffer_is_set_by_script() {
+    let mut s = world_layout();
+    let id = s.run("layout.addFrame", &json!({"shape": {"layer": "Countries", "buffer": 2.5}})).unwrap()["element"].as_u64().unwrap();
+    let buffered = |buffer: f64| FrameShape::Layer { layer: "Countries".into(), filter: None, buffer };
+    assert_eq!(shape_of(&s, id as u32), buffered(2.5));
+    for buffer in [-100.0, 100.0, 0.0] {
+        s.run("layout.update", &json!({"element": id, "shape": {"layer": "Countries", "buffer": buffer}})).unwrap();
+        assert_eq!(shape_of(&s, id as u32), buffered(buffer));
+    }
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(shape_of(&s, id as u32), buffered(100.0));
+    for bad in [json!(100.5), json!(-101), json!("2"), json!(true)] {
+        let refused = s.run("layout.update", &json!({"element": id, "shape": {"layer": "Countries", "buffer": bad}})).unwrap_err();
+        assert!(refused.contains("buffer is millimetres on the page, from -100 (inward) to 100 (outward)"), "{bad}: {refused}");
+    }
+    assert_eq!(shape_of(&s, id as u32), buffered(100.0));
 }
 
 #[test]
@@ -116,6 +137,45 @@ fn rings_left_out_of_a_frames_shape_are_said() {
     );
 }
 
+/// A frame whose polygons are thinned at its own scale loses other rings than the block's outline:
+/// the command that adds it doesn't say the block's, and each export says the frame's.
+#[test]
+fn rings_a_frames_own_outline_leaves_out_are_said_by_the_export() {
+    let mut s = world_layout();
+    // Squares 80° apart and one between them, a strip some 1100 m by 5 m beside it, and another far
+    // from the frame.
+    let square = |x: f64| json!([[x - 1.0, -1], [x + 1.0, -1], [x + 1.0, 1], [x - 1.0, 1], [x - 1.0, -1]]);
+    let strip = |x: f64| json!([[x, 0], [x + 0.01, 0], [x + 0.01, 0.00005], [x, 0.00005], [x, 0]]);
+    let features: Vec<_> = [square(-40.0), square(40.0), square(0.0), strip(1.5), strip(20.0)]
+        .into_iter()
+        .map(|ring| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [ring]}}))
+        .collect();
+    let text = json!({"type": "FeatureCollection", "features": features}).to_string();
+    let data = base64::engine::general_purpose::STANDARD.encode(text);
+    s.run("layer.addDataBytes", &json!({"fileName": "wide.geojson", "data": data})).unwrap();
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 5_500_000})).unwrap();
+    let mark = s.notice_mark();
+    let shape = json!({"layer": "wide"});
+    let id = s.run("layout.addFrame", &json!({"shape": shape, "x": 10, "y": 10, "w": 80, "h": 80})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"element": id, "center": [0, 0], "scale": 5_500_000, "shape": shape})).unwrap();
+    let losses = |s: &Session, mark| -> Vec<_> {
+        let code = Some(rustgis_data::loss::LossCode::ApproximatedFrameShape);
+        s.notices_since(mark).iter().filter(|n| n.loss() == code).map(|n| n.text.clone()).collect()
+    };
+    assert_eq!(losses(&s, mark), Vec::<String>::new(), "the block's outline isn't the one drawn");
+    let dir = super::layout_credits::Dir::new("own-outline");
+    for ext in ["png", "pdf", "svg"] {
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": dir.0.join(format!("page.{ext}")), "dpi": 36})).unwrap();
+        let said = losses(&s, mark);
+        assert!(
+            said.len() == 1
+                && said[0].contains("1 ring(s) of 'wide' were left out of the map frame: those narrower than 0.05 mm on the page"),
+            "{ext}: {said:?}"
+        );
+    }
+}
+
 #[test]
 fn a_frame_shaped_by_a_layer_is_required_by_the_project() {
     let mut s = world_layout();
@@ -126,6 +186,11 @@ fn a_frame_shaped_by_a_layer_is_required_by_the_project() {
     let id = s.run("layout.addFrame", &json!({"shape": {"layer": "Countries"}})).unwrap()["element"].clone();
     let r = requires(&mut s);
     assert!(r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-layer-shape"))), "{r}");
+    assert!(!r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-shape-buffer"))), "{r}");
+    // A reader that knows the shape but not its buffer would drop the buffer and save without it.
+    s.run("layout.update", &json!({"element": id, "shape": {"layer": "Countries", "buffer": -2}})).unwrap();
+    let r = requires(&mut s);
+    assert!(r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-shape-buffer"))), "{r}");
     s.run("layout.update", &json!({"element": id, "shape": "circle"})).unwrap();
     let r = requires(&mut s);
     assert!(!r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-layer-shape"))), "{r}");

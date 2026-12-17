@@ -1227,6 +1227,20 @@ fn hostile_layouts_are_repaired() {
         }
         _ => panic!("frame expected"),
     }
+    // A buffer round a frame's polygons (#3457) is kept in range, and one past the widest is
+    // brought into it.
+    let buffered = |l: &mut Layout, buffer: f64| {
+        if let ElementKind::MapFrame { shape, .. } = &mut l.elements[0].kind {
+            *shape = FrameShape::Layer { layer: "A".into(), filter: None, buffer };
+        }
+    };
+    buffered(&mut l, -2.0);
+    assert!(l.clamp().is_empty(), "a buffer in range is no repair");
+    buffered(&mut l, -500.0);
+    assert_eq!(l.clamp().elements_adjusted, 1);
+    assert!(
+        matches!(&l.elements[0].kind, ElementKind::MapFrame { shape: FrameShape::Layer { buffer, .. }, .. } if *buffer == -MAX_FRAME_SHAPE_BUFFER)
+    );
     assert!(
         matches!(&l.elements[1].kind, ElementKind::Text { size, letter_spacing, .. } if *size <= 400.0 && *letter_spacing == MIN_LETTER_SPACING)
     );
@@ -1624,6 +1638,53 @@ fn grid_labels_follow_the_format() {
     assert_eq!(dms.label(12.0 + 1.0 / 120.0, false, 1.0 / 120.0), "12°00′30″N");
     // Rounding up a second carries into the minutes and degrees.
     assert_eq!(dms.label(12.999_999_9, false, 0.25), "13°00′N");
+}
+
+#[test]
+fn grid_labels_wrap_longitudes_across_the_antimeridian() {
+    let g = Grid::default();
+    assert_eq!(g.label(182.0, true, 2.0), "178°W");
+    assert_eq!(g.label(185.0, true, 5.0), "175°W");
+    assert_eq!(g.label(-185.0, true, 5.0), "175°E");
+    assert_eq!(g.label(180.0, true, 5.0), "180°");
+    assert_eq!(g.label(-180.0, true, 5.0), "180°");
+    assert_eq!(g.label(540.0, true, 5.0), "180°");
+    assert_eq!(g.label(0.0, true, 5.0), "0°");
+    assert_eq!(g.label(360.0, true, 5.0), "0°");
+    assert_eq!(g.label(170.0, true, 5.0), "170°E");
+    // Values that round to 180° or 0° stay unsigned, never 180°W/-180° or 0°W/-0°.
+    assert_eq!(g.label(179.999_999_9, true, 0.01), "180.00°");
+    assert_eq!(g.label(-179.999_999_9, true, 0.01), "180.00°");
+    assert_eq!(g.label(180.000_000_1, true, 0.01), "180.00°");
+    assert_eq!(g.label(359.999_999_9, true, 0.01), "0.00°");
+    let signed = Grid { hemisphere: false, ..Grid::default() };
+    assert_eq!(signed.label(185.0, true, 5.0), "-175°");
+    assert_eq!(signed.label(-185.0, true, 5.0), "175°");
+    assert_eq!(signed.label(179.999_999_9, true, 0.01), "180.00°");
+    assert_eq!(signed.label(180.000_000_1, true, 0.01), "180.00°");
+    assert_eq!(signed.label(540.0, true, 5.0), "180°");
+    assert_eq!(signed.label(360.0, true, 5.0), "0°");
+    let dms = Grid { format: CoordFormat::Dms, ..Grid::default() };
+    assert_eq!(dms.label(185.5, true, 0.5), "174°30′W");
+    assert_eq!(dms.label(179.999_999_9, true, 0.25), "180°00′");
+    assert_eq!(dms.label(180.000_000_1, true, 0.25), "180°00′");
+    // Whole turns are subtracted, so a wrapped longitude labels like the same meridian in range.
+    assert_eq!(dms.label(180.001_25, true, 0.001_25), dms.label(-179.998_75, true, 0.001_25));
+    // A huge longitude keeps its remainder: 1e20 is 280° past whole turns, so 80°W.
+    assert_eq!(g.label(1e20, true, 1.0), "80°W");
+    // Latitude labels are unchanged (not wrapped).
+    assert_eq!(g.label(45.0, false, 15.0), "45°N");
+    assert_eq!(g.label(-45.0, false, 15.0), "45°S");
+    assert_eq!(g.label(90.0, false, 15.0), "90°N");
+    assert_eq!(g.label(-90.0, false, 15.0), "90°S");
+    assert_eq!(signed.label(-45.0, false, 15.0), "-45°");
+    assert_eq!(signed.label(45.0, false, 15.0), "45°");
+    // A latitude that rounds to 0 keeps its letter or sign; only longitudes take the rounded-unsigned rule.
+    assert_eq!(g.label(0.001, false, 0.01), "0.00°N");
+    assert_eq!(g.label(-0.001, false, 0.01), "0.00°S");
+    assert_eq!(signed.label(-0.001, false, 0.01), "-0.00°");
+    // An in-range longitude is formatted as given, not round-tripped through the wrap.
+    assert_eq!(dms.label(0.00125, true, 0.00125), "0°00′05″E");
 }
 
 #[test]
@@ -2981,15 +3042,15 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
 }
 
-/// A frame shaped by a layer's polygons (#3457) is saved by the layer's name and its filter, left
-/// out when it has none, and its outline is its box until it is drawn.
+/// A frame shaped by a layer's polygons (#3457) is saved by the layer's name, its filter and its
+/// buffer, each left out when it has none, and its outline is its box until it is drawn.
 #[test]
 fn a_frame_shape_from_a_layer_is_saved_by_name_and_filter() {
-    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()) };
+    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()), buffer: 2.5 };
     let text = serde_json::to_string(&shape).unwrap();
-    assert_eq!(text, r#"{"Layer":{"layer":"Maciço","where":"nome = 'Caparaó'"}}"#);
+    assert_eq!(text, r#"{"Layer":{"layer":"Maciço","where":"nome = 'Caparaó'","buffer":2.5}}"#);
     assert_eq!(serde_json::from_str::<FrameShape>(&text).unwrap(), shape);
-    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None };
+    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None, buffer: 0.0 };
     assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"Layer":{"layer":"Maciço"}}"#);
     assert_eq!(serde_json::from_str::<FrameShape>(r#"{"Layer":{"layer":"Maciço"}}"#).unwrap(), all);
     assert_eq!(all.outline(), FrameShape::Rectangle.outline());

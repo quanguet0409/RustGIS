@@ -136,33 +136,74 @@ ribbon, arrows at its ends scroll it.
 ### Messages
 
 Open **View › Windows › Messages**, click the status-bar notice or **Messages** button,
-or search for **Messages** in Command Search (`ui.pane.diagnosticLog`). This troubleshooting
-history is separate from **Help › Diagnostic Monitor**, which still shows performance metrics.
+or search for **Messages** in Command Search (`ui.pane.diagnosticLog`). The pane is separate from
+**Help › Diagnostic Monitor**, which shows performance metrics.
 
-Messages are collected even while the pane is closed. The newest entries appear first. A
-command's messages sit under its name, what it worked on (a layer or table) and the UTC time of its
-latest message; a message no command said shows its own time and source (such as Network).
+#### Needs attention
 
-A message that reports lost data is laid out like a compiler's: its severity and [loss
-code](loss-codes.md) (`Warning [changed.truncated] data changed`), the message, then **What
-happened** and **What to do** for that code. Both are built into RustGIS, so they read offline;
-**More in the guide** opens the code's entry. **Undo to before this** takes the project back to
-before that command, and the changes after it, while Undo still reaches it. Expand **Technical
-details** for failed requests: their address, method, observed HTTP status and duration when
-available. Native connection failures and timeouts are identified when the transport knows them; an
-opaque browser failure does not claim a status or a specific DNS, CORS, or connection cause.
+**Needs attention** lists what in the project needs your attention now, such as a layer whose
+data couldn't be read. The status-bar badge (**2 need attention**) shows how many and opens this
+tab; with nothing to attend to, the badge is hidden. Each row names the layer and says why,
+with actions for that layer: **Repair Data Source…** on desktop repairs a link to a local file, and
+**Select layer** finds the layer in Contents; the browser opens uploaded data again with
+**Add Data**. Under the cause, a line says what to do (the error code's advice when there is
+one, else the entry below's), and **Learn more** opens that advice's guide entry. Expand
+**Details** for the exact text: the error code when there is one, the full source path and the
+system's message. Rows that cleared during this session appear under **Resolved**. The tab says what
+needs attention now; **History** keeps what happened, such as the failed read when the project
+opened. Scripts and agents get the same rows, with what to do, from `project.needsAttention`.
 
-Use **All**, **Errors**, **Warnings**, **Info**, **Network failures** or **Data losses** to filter the history
-(**Network failures** also lists the notes below about omitted absences). **Copy diagnostics**
-copies the filtered entries and their technical details, including folded details, as plain
-text: oldest entry first, with UTC Unix-millisecond timestamps, where the pane shows the newest
-first and a UTC date and time. **Clear** clears all entries, not just the selected filter. Closing
-or reopening the pane does not clear it.
+##### A layer's data source can't be read { #source-unreadable }
+
+RustGIS couldn't read the file or table this layer's data comes from, so the layer stays in the
+project without its data. The file may have moved, been renamed or deleted, or not be readable
+as its format.
+
+**What to do:** Use Repair Data Source… to point the layer at a readable copy of the data, or
+restore the file and open the project again.
+
+For a layer from a database or service: Check that its database or service can be reached, then
+open the project again. If it needs a login, use Log In… on its connection in Data Sources.
+
+For data kept in the project: Add the layer's data to the map again from its original file.
+
+In the browser, which can't reach a file by its path, add the file again with **Add Data**.
+
+#### History
+
+Messages are collected even while the pane is closed. The newest entries appear first, one line
+each: a mark for its severity (a red disc for an error, an amber triangle for a warning, a blue
+ring for information) and what happened in plain words. A command's messages sit under a line
+with the UTC time, the command's name and what it worked on (a layer or table); a message no
+command said shows its own time. Hover over a time for its date.
+
+Click a line to open it. An entry that has a code shows **What happened** and **What to do** for
+that code (built into RustGIS, so they read offline) and **Learn more**, which opens the code's
+entry in the guide; then the [loss code](loss-codes.md) and what it did to the data (`changed.truncated`
+data changed), where the message came from, and the message exactly as it was said, with its
+error code, paths and the system's words. Failed requests also show their address, method,
+observed HTTP status and duration when available. Native connection failures and timeouts are
+identified when the transport knows them; an opaque browser failure does not claim a status or a
+specific DNS, CORS, or connection cause. **Undo to before this** takes the project back to before
+that command, and the changes after it, while Undo still reaches it.
+
+An error also shows briefly in the map's corner: the command it came from and the cause in a
+line or two. **Show in Messages** opens its entry here, and the status bar keeps the same short
+form until the next message. A message over 2 KB is cut here; **Copy whole message** beside **Show
+in Messages** copies all of it.
+
+Use **Show** at the top for **All**, **Errors**, **Warnings**, **Info**, **Network failures** or
+**Data losses** (**Network failures** also lists the notes below about omitted absences).
+**More › Copy diagnostics** copies the shown entries and their technical details, including
+folded details, as plain text: oldest entry first, with UTC Unix-millisecond timestamps, where
+the pane shows the newest first. **More › Report a Problem…** opens Report a Problem, and
+**More › Clear history** clears all entries, not just the ones shown. Closing or reopening the pane does not
+clear it.
 
 A map tile a server doesn't have (HTTP 404, or 410 where it is gone) is routine, as is a Zarr
 store's absent chunk, so each isn't listed. One **Network** note per server says that such
 absences are omitted, naming the first address. Past 64 servers one more note says that further
-servers aren't listed. A note that has left the 500 entries, or a **Clear**, lets its server be
+servers aren't listed. A note that has left the 500 entries, or **Clear history**, lets its server be
 noted again.
 
 The last 500 entries are kept in memory for this session, including across project changes;

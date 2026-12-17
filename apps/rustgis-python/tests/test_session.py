@@ -535,6 +535,28 @@ def test_a_layer_read_in_place_exports_its_whole_source(tmp_path):
     assert [text for text, _ in session.notices() if "1 row couldn't be read and was left out" in text]
 
 
+@pytest.mark.parametrize("state", ["missing", "changed"])
+def test_streamed_export_keeps_typed_reread_code(tmp_path, state):
+    session = rustgis.Session()
+    path = tmp_path / "[error.permission-denied] waiting for the file's bytes-backing.geojson"
+    path.write_text(json.dumps(POINTS))
+    layer = session.add_data(path, stream=True, name="Parcels")
+    assert len(layer.to_geojson()["features"]) == 2
+    if state == "missing":
+        path.unlink()
+    else:
+        path.write_text("{}")
+    with pytest.raises(rustgis.RustGISError) as failed:
+        layer.to_geojson()
+    message = str(failed.value)
+    if state == "missing":
+        assert message.startswith("[error.file-not-found] "), message
+    else:
+        assert not message.startswith("[error."), message
+        assert "changed on disk" in message
+    assert "Parcels" in message
+
+
 def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
     session = rustgis.Session()
     csv = tmp_path / "points.csv"
@@ -745,3 +767,25 @@ def test_failed_start_preserves_same_value_setting_written_by_script():
         assert s.run("gp.threads")["threads"] == 3
     finally:
         s.run("gp.threads", threads=None)
+
+
+@pytest.mark.parametrize("layer, detail", [(4294967295, "with id 4294967295"), ("Missing parcels", "named 'Missing parcels'")])
+def test_layer_resolvers_report_missing_layer_code(sample, layer, detail):
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.layer(layer)
+    assert str(failed.value) == f"[error.layer-not-found] no layer {detail}"
+    # The native GeoJSON adapter also accepts names, independently of Layer's summary lookup.
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample._engine.layer_geojson(layer, False)
+    assert str(failed.value) == f"[error.layer-not-found] no layer {detail}"
+
+
+def test_removed_layer_geojson_and_command_context_keep_leading_code(sample):
+    layer = sample.layer("Cities")
+    sample.remove_layer(layer)
+    with pytest.raises(rustgis.RustGISError) as failed:
+        layer.to_geojson()
+    assert str(failed.value) == f"[error.layer-not-found] no layer with id {layer.id}"
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.run("layer.remove", layer="Missing parcels")
+    assert str(failed.value) == "[error.layer-not-found] layer.remove: no layer named 'Missing parcels'"

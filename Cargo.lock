@@ -5425,6 +5425,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
+ "sevenz-rust2",
  "sha2 0.11.3",
  "sys-locale",
  "tiny-skia 0.12.0",
@@ -5476,6 +5477,7 @@ version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "geo",
  "roxmltree",
  "rustgis-data",
  "rustgis-geom",
@@ -6503,9 +6505,8 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d124e9e86edd71bee6c3fb601d90e689b583e35aa48b349a908559bfebbe4407"
+version = "0.4.0"
+source = "git+https://github.com/opengeos/terrio?rev=a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a#a9ff7e1e00a3f169000a730d3adcfb74ceefdd2a"
 dependencies = [
  "geographiclib-rs",
  "libc",

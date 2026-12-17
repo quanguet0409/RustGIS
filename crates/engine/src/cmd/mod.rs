@@ -37,6 +37,7 @@ pub mod imagery;
 pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
+pub(crate) mod kept_read;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
@@ -44,6 +45,8 @@ pub mod layout;
 pub mod navigate;
 pub mod nldi;
 pub mod notebook;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod packages;
 pub mod pg;
 pub mod plugins;
 pub mod portals;
@@ -88,6 +91,7 @@ pub mod zarr;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use rustgis_data::error::ErrorCode;
 use serde_json::Value;
 
 use crate::{CommandSpec, Session};
@@ -177,10 +181,17 @@ pub fn spec(id: &str) -> Option<&'static CommandSpec> {
         .get(id)
 }
 
+/// A required parameter that its parser could not read. Null is supplied input too;
+/// choosing the code from the original value avoids calling a wrong type missing.
+pub(crate) fn required_parameter(p: &Value, key: &str, detail: &str) -> String {
+    let code = if p.get(key).is_none() { ErrorCode::MissingParameter } else { ErrorCode::InvalidParameter };
+    code.message(detail)
+}
+
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
-    let crs = rustgis_data::raster::Crs::parse(text)?;
+    let crs = rustgis_data::raster::Crs::parse_coded(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
         s.say_warning(note.prefixed("crs"));
     }
@@ -194,7 +205,7 @@ pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::ras
 pub(crate) fn within(key: &str, of: &str, text: &str, limit: usize) -> Result<String, String> {
     let n = text.chars().count();
     if n > limit {
-        return Err(format!("{key} is {n} characters: {of} takes at most {limit}"));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} is {n} characters: {of} takes at most {limit}")));
     }
     Ok(text.to_string())
 }
@@ -209,7 +220,7 @@ pub(crate) fn name_given(p: &Value, of: &str, max: usize) -> Result<Option<Strin
 /// many there are and how many `of` takes, rather than the rest dropped without a word (#1888).
 pub(crate) fn at_most<T>(key: &str, of: &str, items: &[T], limit: usize) -> Result<(), String> {
     if items.len() > limit {
-        return Err(format!("{key} has {} entries: {of} takes at most {limit}", items.len()));
+        return Err(ErrorCode::InvalidParameter.message(format!("{key} has {} entries: {of} takes at most {limit}", items.len())));
     }
     Ok(())
 }
@@ -243,8 +254,8 @@ pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_m
             .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(rustgis_map::Rgba::from_hex)
             .map(|rgba| Some(Some(rgba)))
-            .ok_or_else(|| format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'")),
-        Some(_) => Err(format!("{k} must be \"#RRGGBB\" or null")),
+            .ok_or_else(|| ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" (opaque), not '{c}'"))),
+        Some(_) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be \"#RRGGBB\" or null"))),
     }
 }
 
@@ -256,17 +267,28 @@ pub(crate) fn f(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).filter(|x: &f64| x.is_finite())
 }
 
+/// Refuses `k` when it is given (and not null) and isn't `took`, what the command takes of it: a
+/// value past its range, held to it, or one that isn't a number. `range` says what it takes.
+pub(crate) fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        Some(v) if f(p, k).is_none() || f(p, k) != took => Err(format!("{k} {v}: {range}")),
+        _ => Ok(()),
+    }
+}
+
 /// A whole number from an integer, a float with no fraction, or a numeric string (forms send
 /// numbers as floats).
 pub(crate) fn uint(p: &Value, k: &str) -> Option<u64> {
     f(p, k).filter(|x| *x >= 0.0 && x.fract() == 0.0 && *x <= u64::MAX as f64).map(|x| x as u64)
 }
 
+pub(crate) use rustgis_analysis::whole_u64;
+
 /// Moves item `from` of `items` to `p`'s `to` (0: first; past the end: last) for `map.move` and
 /// `layout.move`, and gives where it went. A move to where the item is changes nothing and leaves
 /// no undo step.
 pub(crate) fn move_item<T>(s: &mut Session, items: impl Fn(&mut Session) -> &mut Vec<T>, from: usize, p: &Value) -> Result<usize, String> {
-    let to = uint(p, "to").ok_or("to is required (an index)")?;
+    let to = uint(p, "to").ok_or_else(|| required_parameter(p, "to", "to is required (an index)"))?;
     let v = items(s);
     if from >= v.len() {
         return Err("no such item".into());
@@ -546,6 +568,8 @@ pub(crate) fn take_unread_bools() -> Option<String> {
 /// Shared absence reported by layer conditions before command execution.
 pub(crate) const NO_ACTIVE_LAYER: &str = "select a layer in the Layers pane first";
 pub(crate) const NO_ACTIVE_RASTER: &str = "select a raster layer in the Layers pane first";
+pub(crate) const FEATURE_LAYER_REQUIRED: &str = "this works on feature layers, not rasters";
+pub(crate) const RASTER_LAYER_REQUIRED: &str = "this works on raster layers";
 pub(crate) const NO_ACTIVE_POLYGONS: &str = "select a layer containing polygons in the Layers pane first";
 
 pub(crate) fn need_layer(s: &Session) -> Option<&'static str> {
@@ -565,7 +589,7 @@ pub(crate) fn need_layer_or_table(s: &Session) -> Option<&'static str> {
 pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if !l.is_raster() => None,
-        Some(_) => Some("this works on feature layers, not rasters"),
+        Some(_) => Some(FEATURE_LAYER_REQUIRED),
         None => Some(NO_ACTIVE_LAYER),
     }
 }

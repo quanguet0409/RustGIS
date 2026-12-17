@@ -107,6 +107,15 @@ pub struct Dialogs {
     pub mode: &'static str,
     /// Export Features' GeoPackage destination: one of [`GPKG_MODES`]' codes (empty: a new file).
     pub gpkg_mode: &'static str,
+    /// Export Orbit's file picker is open: the button stays disabled until it answers.
+    pub orbit_picking: bool,
+    /// The request id owning `orbit_picking`, so a stale answer cannot clear a newer picker.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser has no system file picker"))]
+    pub(crate) orbit_request: Option<u64>,
+    /// Export Features' or Export Table's file picker is open: the button waits for it.
+    pub export_picking: bool,
+    /// The request id owning `export_picking`, so a stale answer cannot clear a newer picker.
+    pub(crate) export_request: Option<u64>,
     /// The layer Export Features was opened on (its id and instance), exported whatever is
     /// selected while the dialog stays open.
     pub export_layer: Option<(u32, u64)>,
@@ -166,6 +175,13 @@ pub enum DxfSource {
 }
 
 impl Dialogs {
+    /// Replaces the whole dialog state with `next`, advancing the opening generation from this
+    /// one so a picker answering for the old dialog cannot match the replacement.
+    pub(crate) fn replace_with(&mut self, mut next: Self) {
+        next.opened = self.opened.wrapping_add(1);
+        *self = next;
+    }
+
     /// Opens Add Field, Calculate Field or Export Table (`which`) on standalone table `id`.
     pub fn open_on_table(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
         // The name kept is a `&'static str`, as `open` keeps it.
@@ -866,7 +882,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 // A file picker cancelled keeps the dialog open, the values typed still in it:
                 // `ui.exportOrbit` answers null when no file was picked.
                 let mut picked = true;
-                close = buttons(app, ui, "Export…", |app| {
+                close = buttons_enabled(app, ui, "Export…", !app.dialogs.orbit_picking, |app| {
                     // Empty keeps the command's default; anything else must be a number, which
                     // the command checks against its range.
                     let mut p = json!({});
@@ -998,7 +1014,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 match reads {
                     Some(Err(e)) => {
                         let t = Tokens::get(ui.ctx());
-                        ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+                        crate::diagnosticlog::invalid_expression(ui, &e, &t);
                     }
                     Some(Ok(Some(preview))) if !preview.is_empty() => {
                         ui.label(egui::RichText::new(calculation_preview(&preview)).small());
@@ -1261,7 +1277,11 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
     if into_existing {
         ui.label(egui::RichText::new(tl!("Pick the GeoPackage next. Its other tables are kept.")).small().weak());
     }
-    buttons(app, ui, if web { "Download" } else { "Export…" }, |app| {
+    let mut started = false;
+    let mut submitted = false;
+    let clicked = buttons_enabled(app, ui, if web { "Download" } else { "Export…" }, !app.dialogs.export_picking, |app| {
+        submitted = true;
+        app.dialogs.error = None;
         let mut p = json!({"format": app.dialogs.mode});
         let (command, key, target) = if table {
             ("ui.exportTable", "table", app.dialogs.export_table)
@@ -1276,8 +1296,11 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             p["mode"] = json!(app.dialogs.gpkg_mode);
             p["tableName"] = json!(app.dialogs.text);
         }
-        app.run(command, p).map(|_| ())
-    })
+        let result = app.run(command, p)?;
+        started = web || !result.is_null();
+        Ok(())
+    });
+    clicked && (started || !submitted)
 }
 
 /// Add Delimited Text's separators: (code, name).
@@ -2693,6 +2716,22 @@ fn add_for_editing(app: &mut RustGisApp, address: String) -> Result<(), String> 
     app.run("pg.addLayer", p).map(|_| ())
 }
 
+/// Picks the GeoPackage file to add a feature table from.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_gpkg_file(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["gpkg"], Some(tl!("GeoPackage")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("gpkgAddLayer") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.a = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
 /// Load one GeoPackage feature table whole, to be edited and saved back to its file.
 fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     ui.label(egui::RichText::new(tl!("Loads one feature table of a GeoPackage on this computer (up to 100,000 rows) so its edits can be saved back to that table with Edit › Save to GeoPackage. It needs an INTEGER PRIMARY KEY.")).weak());
@@ -2702,10 +2741,8 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).desired_width(260.0)).labelled_by(input_label.id);
             #[cfg(not(target_arch = "wasm32"))]
-            if ui.button(tl!("Browse…")).clicked()
-                && let Some(path) = pick_open(&["gpkg"], tl!("GeoPackage"))
-            {
-                app.dialogs.a = path;
+            if ui.button(tl!("Browse…")).clicked() {
+                pick_gpkg_file(app);
             }
         });
         ui.end_row();
@@ -2932,6 +2969,40 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
+/// Picks a PMTiles or MBTiles archive for Add Tile Layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_tile_archive(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["pmtiles", "mbtiles"], Some(tl!("Tile archive")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
+            app.dialogs.text = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
+/// Picks a saved MapLibre style file for Add Tile Layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_style_file(app: &mut RustGisApp) {
+    let opened = app.dialogs.opened;
+    let _ = app.ask_open_file(None, &["json"], Some(tl!("MapLibre style")), move |app, picked| {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, crate::tl!("the dialog"));
+                return Ok(Value::Null);
+            }
+            app.dialogs.mode = "style";
+            app.dialogs.text = path;
+        }
+        Ok(Value::Null)
+    });
+}
+
 /// Add Tile Layer: an XYZ/TMS/WMS template, vector tiles or a MapLibre style by address.
 fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     use rustgis_engine::map::TileKind;
@@ -2946,21 +3017,15 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             );
             // A PMTiles or MBTiles file on this computer (the web app reads PMTiles archives from
             // web addresses, and MBTiles files through Add Data).
-            if !cfg!(target_arch = "wasm32")
-                && ui.button(tl!("Tile Archive File…")).clicked()
-                && let Some(path) = pick_open(&["pmtiles", "mbtiles"], tl!("Tile archive"))
-            {
-                app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
-                app.dialogs.text = path;
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button(tl!("Tile Archive File…")).clicked() {
+                pick_tile_archive(app);
             }
             // A MapLibre style saved on this computer, such as one exported from a style editor
             // (#2388): its tiles still come from the web addresses it names.
-            if !cfg!(target_arch = "wasm32")
-                && ui.button(tl!("Style File…")).on_hover_text(tl!("A MapLibre style (.json) on this computer.")).clicked()
-                && let Some(path) = pick_open(&["json"], tl!("MapLibre style"))
-            {
-                app.dialogs.mode = "style";
-                app.dialogs.text = path;
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button(tl!("Style File…")).on_hover_text(tl!("A MapLibre style (.json) on this computer.")).clicked() {
+                pick_style_file(app);
             }
         });
         ui.end_row();
@@ -3285,7 +3350,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
             );
         }
         Some(crate::matchcount::Shown::Invalid(e)) => {
-            ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+            crate::diagnosticlog::invalid_expression(ui, &e, t);
         }
         Some(crate::matchcount::Shown::Failed(e)) => {
             ui.label(egui::RichText::new(e).small().color(t.red));
@@ -4011,6 +4076,10 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         counted(&mut h);
+        h.state_mut().dialogs.text = "(1".into();
+        h.step();
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert_eq!(h.state().dialogs.matching.starts, 1, "syntax rejection starts no worker");
         h.state_mut().dialogs.text = "nope = 1".into();
         h.step();
         assert!(h.query_by_label("Invalid: no field named 'nope'").is_some(), "said in the frame that sees it");
@@ -4693,6 +4762,50 @@ mod tests {
         assert_eq!(shown(&h) + 1, offered, "the list closed");
         assert!(h.query_by_label_contains("no field named 'pop_'").is_some(), "the error once the list is closed");
         assert_eq!(h.state().dialogs.open, Some("calculateField"), "Escape took the list, not the dialog");
+    }
+
+    // The long stand-in language is only built on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calculate_field_keeps_long_diagnostic_copy_reachable() {
+        use egui_kittest::kittest::Queryable;
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::i18n::pseudo::set(self.0);
+            }
+        }
+        let _restore = Restore(crate::i18n::pseudo::on());
+        crate::i18n::pseudo::set(true);
+        for size in [vec2(1280.0, 720.0), vec2(900.0, 560.0), vec2(360.0, 760.0)] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.run("layer.addDataText", json!({"fileName": "pops.csv", "text": "pop_est,name\n1,a\n"})).unwrap();
+            app.run("edit.enable", json!({"on": true})).unwrap();
+            let id = app.session.project.tables[0].id;
+            app.run("ui.dialog", json!({"name": "calculateField", "table": id})).unwrap();
+            let steps = app.session.undo_depth();
+            let mut h = app_harness(app);
+            h.set_size(size);
+            h.run_steps(3);
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cf_expression")));
+            h.run();
+            let expression = format!("1 {}", "x".repeat(6000));
+            h.event(egui::Event::Text(expression.clone()));
+            h.run();
+            h.get_by_label(crate::i18n::t("Technical details")).click();
+            h.run();
+            let copy = h.get_by_label(crate::i18n::t("Copy diagnostics")).rect();
+            assert!(h.ctx.content_rect().contains_rect(copy), "Copy diagnostics {copy:?} must fit {size:?}");
+            let original =
+                rustgis_engine::data::query::parse_with_diagnostics(&expression, &h.state().session.project.tables[0].dataset).unwrap_err();
+            h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+            let copied = (0..8).any(|_| {
+                h.step();
+                h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &original))
+            });
+            assert!(copied, "copy preserves the complete original at {size:?}");
+            assert_eq!(h.state().session.undo_depth(), steps, "invalid typing changes no data");
+        }
     }
 
     /// A call's signature floats over the box, so the error under it stays in view: `sqrt()`
@@ -5935,7 +6048,8 @@ mod tests {
         );
         h.state_mut().run("tool.set", json!({"tool":"measure"})).unwrap();
         h.run_steps(3);
-        let at = h.state().map.view_rect.unwrap().0.right_bottom() - vec2(80.0, 80.0);
+        // Above the toasts in the map's corner.
+        let at = h.state().map.view_rect.unwrap().0.right_center() - vec2(80.0, 0.0);
         h.event(egui::Event::PointerMoved(at));
         for pressed in [true, false] {
             h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });

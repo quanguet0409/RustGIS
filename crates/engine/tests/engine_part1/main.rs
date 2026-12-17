@@ -6087,6 +6087,7 @@ fn opening_says_which_label_expressions_it_dropped() {
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("3 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    assert!(said[0].text.ends_with("; shorten each to 10000 characters or fewer"), "{said:?}");
     assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
     // A class the reader drops for another reason (here a repeated name) is said by that notice,
     // not counted again as an expression dropped for length.
@@ -6115,6 +6116,7 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    assert!(said[0].text.ends_with("; shorten each to 10000 characters or fewer"), "{said:?}");
     // A six-element array doesn't read as a class: it must not stop the project opening, and each
     // over-long expression the reader drops with it is counted, wherever it stands.
     project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
@@ -6123,6 +6125,10 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said.iter().any(|n| n.text.contains("2 label expression(s) longer than 10000 characters dropped")), "{said:?}");
     assert!(said.iter().any(|n| n.text.contains("2 label expression(s) in a list of more than 4 entries dropped")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.ends_with("; cut each list to 4 entries or fewer")), "{said:?}");
+    // The loss-codes guide gives the same limits as these notices.
+    let guide = include_str!("../../../../docs/user-guide/loss-codes.md").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(guide.contains("shorten it to 10,000 characters or fewer, or cut its list to at most four entries"), "loss-codes.md");
     assert!(said.iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)), "{said:?}");
 }
 
@@ -6415,7 +6421,7 @@ fn labels_take_other_positions_along_lines() {
     // Turned on or off, the labels are locked again, with the anchors of their places on the line.
     let key = (id, 0, 0, 0);
     for on in [false, true] {
-        s.map_mut().label_lock = Some(vec![(key, rustgis_map::LockedPlace { place: 1, callout: None })]);
+        s.map_mut().label_lock = Some(vec![(key, rustgis_map::LockedPlace { place: 1, callout: None, lines: 0 })]);
         s.map_mut().label_lock_line_anchors.insert(key, Default::default());
         s.run("labels.placement", &json!({"layer": "Rivers", "class": "Big", "otherPositions": on})).unwrap();
         assert!(s.map().label_lock.is_none() && s.map().label_lock_line_anchors.is_empty(), "{on}: locked again");
@@ -6435,7 +6441,7 @@ fn a_lock_on_a_line_holds_while_its_labels_keep_their_side() {
     // Locked, the label on the other side of its line; then `p` run.
     let held_after = |s: &mut Session, p: Value| {
         let key = (id, 0, 0, 0);
-        s.map_mut().label_lock = Some(vec![(key, rustgis_map::LockedPlace { place: 1, callout: None })]);
+        s.map_mut().label_lock = Some(vec![(key, rustgis_map::LockedPlace { place: 1, callout: None, lines: 0 })]);
         s.map_mut().label_lock_line_anchors.insert(key, Default::default());
         s.run("labels.placement", &p).unwrap();
         s.map().label_lock.is_some()
@@ -6697,7 +6703,7 @@ fn changing_line_repeat_relocks_alternative_positions() {
     let c = &mut s.map_mut().layer_mut(id).unwrap().labels.default;
     c.other_positions = true;
     c.placement = rustgis_map::LabelPlacement::Parallel;
-    s.map_mut().label_lock = Some(vec![((id, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None })]);
+    s.map_mut().label_lock = Some(vec![((id, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None, lines: 0 })]);
     s.run("labels.placement", &json!({"layer": "Rivers", "repeat": 144})).unwrap();
     assert!(s.map().label_lock.is_none());
 }
@@ -6712,7 +6718,7 @@ fn a_line_class_flag_with_no_effect_keeps_the_lock() {
     let id = s.map().layer_by_name("Rivers").unwrap().id;
     s.run("labels.placement", &json!({"layer": "Rivers", "position": "curved", "otherPositions": true})).unwrap();
     let held = |s: &mut Session, layer: u32, name: &str, change: Value| {
-        s.map_mut().label_lock = Some(vec![((layer, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None })]);
+        s.map_mut().label_lock = Some(vec![((layer, 0, 0, 0), rustgis_map::LockedPlace { place: 1, callout: None, lines: 0 })]);
         let mut p = change;
         p["layer"] = json!(name);
         s.run("labels.placement", &p).unwrap();
@@ -12274,7 +12280,8 @@ fn a_warp_refuses_a_globe_in_degrees_and_bounds_its_memory() {
     let strip = georef::fit(Kind::Affine, &gcps(&|c, r| (500_000.0 + c * 2.5e7, 4_000_000.0 - r * 0.025))).unwrap();
     let utm13 = Crs::from_epsg(32613).unwrap();
     let e = warp::warp(&r, &strip, &o(utm13, utm13, Some(1.0))).unwrap_err();
-    assert!(e.contains("cellSize"), "{e}");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&e), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
+    assert!(e.contains("larger cell size"), "{e}");
 }
 
 /// A scan opened from a PNG and warped onto its points has coordinates for real: the cell is the
@@ -15692,7 +15699,8 @@ fn missing_read_in_place_file_names_layer_and_path_once() {
             }
             let notices: Vec<_> = folder.notices_since(mark).iter().filter(|n| n.error).collect();
             assert_eq!(notices.len(), 1, "{notices:?}");
-            assert!(notices[0].text.starts_with("7 linked layers"), "{notices:?}");
+            assert_eq!(rustgis_data::error::ErrorCode::from_message(&notices[0].text), Some(rustgis_data::error::ErrorCode::FileNotFound));
+            assert!(notices[0].text.starts_with("[error.file-not-found] 7 linked layers"), "{notices:?}");
             assert!(notices[0].text.contains("2 more"), "{notices:?}");
             assert_eq!(notices[0].text.matches("Repair Data Source").count(), 1);
         }

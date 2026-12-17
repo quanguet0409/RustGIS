@@ -3,7 +3,8 @@
 // node smoke/ranges.mjs --dist /tmp/rustgis-ranges --chrome /path/to/chrome
 import { startChrome } from './chrome.mjs';
 import { createServer } from 'node:http';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
@@ -29,6 +30,14 @@ const server = createServer((req, res) => {
   if (req.url === '/gzip') {
     const compressed = gzipSync(Buffer.from('fits'));
     res.writeHead(200, {'Content-Encoding': 'gzip', 'Content-Length': compressed.length});
+    res.end(compressed);
+    return;
+  }
+  if (['/gzip-whole', '/gzip-hidden', '/gzip-part'].includes(req.url)) {
+    const compressed = gzipSync(Buffer.alloc(200, 'x'));
+    const last = compressed.length - 1;
+    const range = {'/gzip-whole': `bytes 0-${last}/${last + 1}`, '/gzip-part': `bytes 0-${last}/900`}[req.url];
+    res.writeHead(206, {'Content-Encoding': 'gzip', 'Content-Length': compressed.length, ...(range && {'Content-Range': range})});
     res.end(compressed);
     return;
   }
@@ -90,5 +99,12 @@ try {
   }
   server.closeAllConnections();
   await new Promise(ok => server.close(ok));
-  rmSync(work, {recursive: true, force: true});
+  // Chrome's helper processes can outlive it and still write here: the delete is tried again for
+  // about 5 s. Not with `rmSync`, which rounds each wait down to whole seconds.
+  try {
+    await rm(work, {recursive: true, force: true, maxRetries: 10, retryDelay: 100});
+  } catch (e) {
+    console.error(`ranges: FAILED: couldn't delete ${work}: ${e.message}`);
+    process.exitCode = 1;
+  }
 }

@@ -999,6 +999,8 @@ fn chunked_label_compaction_keeps_late_priorities_stable_ties_and_nan_order() {
             )
                 .into()
         })
+        // The last to come rank highest among the few that rank at all (#4826).
+        .map(|c: Candidate| Candidate { rank: if c.key.1 % 1000 == 999 { (c.key.1 as f64).into() } else { Rank::NONE }, ..c })
         .collect();
     let expected = place_labels(candidates.clone(), vec![], 320.0, 240.0, false);
     let mut compacted = Vec::new();
@@ -2725,6 +2727,25 @@ fn shapefile_draw_fields_match_resident_pixels() {
     assert_eq!(rendered.pixmap.data(), expected.pixmap.data());
 }
 
+/// A streamed draw reads the fields a label class's callout line starts at (#4558).
+#[test]
+fn a_streamed_draw_reads_the_callout_line_fields() {
+    let ds = Dataset::new(
+        "lines",
+        GeometryType::Point,
+        vec![Field::new("spare", FieldType::Text), Field::new("FROM_X", FieldType::Double), Field::new("FROM_Y", FieldType::Double)],
+    );
+    let mut map = Map::new("lines");
+    map.basemap = rustgis_map::Basemap::Blank;
+    map.add_dataset(ds);
+    let layer = &mut map.layers[0];
+    layer.labels.enabled = true;
+    layer.labels.default.field = "spare".into();
+    assert_eq!(draw_fields(layer), Some(vec![0]));
+    layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+    assert_eq!(draw_fields(layer), Some(vec![0, 1, 2]));
+}
+
 /// A broad interactive draw says when it samples, and a zoomed view within the same
 /// layer renders every match once the independent index count is below the cap.
 #[test]
@@ -2983,7 +3004,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     m.layers[0].line_strokes = vec![mark(12.0), mark(4.0)];
     m.layers[0].stroke_levels = true;
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
-    let said = |size: usize| {
+    let said_of = |m: &Map, size: usize| {
         let mut actual = m.clone();
         actual.layers[0] = streamed(&m.layers[0], size);
         crate::approximations::take();
@@ -2992,6 +3013,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
             .iter()
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels) && n.contains("a batch of features at a time"))
     };
+    let said = |size| said_of(&m, size);
     assert!(!said(100), "one batch");
     assert!(said(2), "three batches");
     // Room for one waiting in each batch of two: one past it in each, three said together.
@@ -3004,6 +3026,20 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     r.unwrap();
     let notes = crate::approximations::take();
     assert!(notes.iter().any(|n| n.contains("3 of its features are drawn a feature at a time")), "{notes:?}");
+    // A mixed layer's points in the batches after its polygon's draw at once, over its levels: said
+    // too (#4566). In the batches before it they end up under them, as in one batch.
+    let c = |x: f64, y: f64| Coord::new(x * 0.001, y * 0.001);
+    let polygon = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(5.0, 0.0), c(5.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]]]);
+    for (at, expected) in [(0, true), (5, false)] {
+        let mut ds = Dataset::new("mixed", GeometryType::Point, vec![]);
+        for i in 0..6 {
+            ds.push(Some(if i == at { polygon.clone() } else { Geometry::Point(c(i as f64, 0.0)) }), vec![]);
+        }
+        let mut mixed = Map::new("test");
+        mixed.add_dataset(ds);
+        (mixed.layers[0].stroke_levels, mixed.layers[0].fill_outline_level) = (true, Some(2));
+        assert_eq!(said_of(&mixed, 2), expected, "polygon at {at}");
+    }
 }
 
 /// Points of a layer read in place, drawn apart by Displacement with symbol levels on: their
@@ -3039,4 +3075,91 @@ fn displaced_marks_of_a_layer_read_in_place_are_said() {
     };
     assert!(said(true), "levels on");
     assert!(!said(false), "levels off");
+}
+
+/// A source read a view at a time, with no chunks to stream: all its features each read.
+struct Window {
+    info: SourceInfo,
+    ds: Dataset,
+}
+
+impl FeatureSource for Window {
+    fn info(&self) -> &SourceInfo {
+        &self.info
+    }
+    fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+        let n = self.ds.features.len() as u64;
+        Ok(Batch { features: self.ds.features.iter().cloned().collect(), matched: n, complete: true, ..Default::default() })
+    }
+}
+
+/// `layer` read from a [`Window`] source, as a GeoPackage or GeoJSON file read in place is.
+fn windowed(layer: &Layer) -> Layer {
+    let ds = layer.dataset.clone();
+    let info = SourceInfo {
+        name: ds.name.clone(),
+        format: "test",
+        geometry_type: ds.geometry_type,
+        fields: ds.fields.clone(),
+        extent: ds.extent(),
+        count: Some(ds.features.len() as u64),
+        crs: "EPSG:4326".into(),
+        indexed: true,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let mut l = layer.clone();
+    l.dataset.features = ds.features.iter().take(1).cloned().collect::<Vec<_>>().into();
+    l.source = Some(SourceLayer::from_path("test.gpkg", None, Box::new(Window { info, ds })));
+    l
+}
+
+/// A layer read in place, set to merge its features, draws them apart and says so (#882 piece 8d):
+/// streamed a chunk at a time, or read a view at a time.
+#[test]
+fn a_layer_read_in_place_draws_its_features_apart_saying_so() {
+    for kind in ["streamed", "windowed"] {
+        let mut m = super::merge_tests::parcels("a", "a", true);
+        let layer = if kind == "streamed" { streamed(&m.layers[0], 1) } else { windowed(&m.layers[0]) };
+        m.layers[0] = layer;
+        let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+        settle(&mut m, &v);
+        approximations::take();
+        let r = render(&mut m, &v).unwrap();
+        let edge = r.pixmap.pixels()[(100 * 200 + 100) as usize];
+        assert!(edge.alpha() > 200 && edge.red() < 80, "{kind}: outlined apart: {edge:?}");
+        let notes = approximations::take();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures) && n.text.contains("read in place")),
+            "{kind}: {notes:?}"
+        );
+    }
+}
+
+/// A layer read in place, set to be filled outside its polygons, draws them as they are and says
+/// so (#882 piece 8d): streamed a chunk at a time (each chunk drawn from a copy without its
+/// source), or read a view at a time. Loaded, it says nothing.
+#[test]
+fn a_layer_read_in_place_draws_its_polygons_filled_saying_so() {
+    for kind in ["streamed", "windowed", "loaded"] {
+        let mut m = super::merge_tests::parcels("a", "a", false);
+        m.layers[0].inverted = true;
+        let layer = match kind {
+            "streamed" => streamed(&m.layers[0], 1),
+            "windowed" => windowed(&m.layers[0]),
+            _ => m.layers[0].clone(),
+        };
+        m.layers[0] = layer;
+        let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+        settle(&mut m, &v);
+        approximations::take();
+        render(&mut m, &v).unwrap();
+        let notes = approximations::take();
+        let said = notes
+            .iter()
+            .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedPolygonsInverted) && n.text.contains("read in place"));
+        assert_eq!(said, kind != "loaded", "{kind}: {notes:?}");
+    }
 }

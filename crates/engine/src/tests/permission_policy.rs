@@ -1504,6 +1504,108 @@ fn permission_policy_effects_follow_saved_locator_streamed_and_time_sources() {
     assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"direction":"next"}))), Outcome::NeedsApproval(_)));
 }
 
+/// An approval of a layout command is of that layout: one removed and replaced by another with the
+/// same name, place and element id is a different layout (#4611).
+#[test]
+fn permission_policy_a_layout_approval_is_refused_for_a_replacement_of_the_same_name() {
+    let mut s = world();
+    let made = |s: &mut Session| {
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        let id = s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap()["element"].clone();
+        s.run("layout.update", &json!({"element":id,"name":"Logo"})).unwrap();
+        id
+    };
+    // Keeps the task's `layer.addUrl` off the network.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    let first = made(&mut s);
+    s.run(
+        "task.new",
+        &json!({"name":"Drop logo","steps":[
+            {"title":"Step","command":"layout.removeElement","params":{"element":"Logo"}},
+            {"title":"Step","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(125);
+    let call = Call::command("task.run", json!({"task":"Drop logo"}));
+    // Control: with the layout untouched, the approved plan runs.
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope.clone(), p.allow(), &call).unwrap();
+    assert!(s.project.layouts[0].named("Logo").next().is_none());
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    made(&mut s);
+    let p = pending(&s, &scope, &call);
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    assert_eq!(made(&mut s), first, "the replacement has the same element id");
+    assert!(s.run_permitted(scope, p.allow(), &call).unwrap_err().contains("changed since you approved it"));
+    assert!(s.project.layouts[0].named("Logo").next().is_some(), "the new layout's Logo stays");
+}
+
+/// The layout states that returned early bind the layout too (#4611): turning a series off, closing
+/// and an element update each ask again once the layout is replaced.
+#[test]
+fn permission_policy_every_layout_state_binds_the_layout() {
+    for (command, params) in [
+        ("layout.series", json!({"layout":0,"off":true})),
+        ("layout.close", json!({})),
+        ("layout.update", json!({"layout":0,"element":1,"x":20})),
+    ] {
+        let mut s = world();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.leave_downloads = true;
+        }
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+        s.run(
+            "task.new",
+            &json!({"name":"T","steps":[
+                {"title":"Step","command":command,"params":params},
+                {"title":"Step","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+            ]}),
+        )
+        .unwrap();
+        let (scope, _) = assistant(126);
+        let call = Call::command("task.run", json!({"task":"T"}));
+        let p = pending(&s, &scope, &call);
+        s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+        let refused = s.run_permitted(scope, p.allow(), &call).unwrap_err();
+        assert!(refused.contains("changed since you approved it"), "{command}: {refused}");
+    }
+}
+
+/// A task that renames a layout and then edits it by place runs as approved (#4611): the layout is the
+/// same one, so only a replacement, not a rename the task itself makes, asks again.
+#[test]
+fn permission_policy_a_task_renaming_a_layout_then_updating_it_runs_as_approved() {
+    let mut s = world();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+    s.run(
+        "task.new",
+        &json!({"name":"T","steps":[
+            {"title":"Rename","command":"layout.rename","params":{"layout":0,"newName":"Sheet"}},
+            {"title":"Move","command":"layout.update","params":{"layout":0,"element":1,"x":20}},
+            {"title":"Fetch","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(127);
+    let call = Call::command("task.run", json!({"task":"T"}));
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope, p.allow(), &call).unwrap();
+    assert_eq!(s.project.layouts[0].name, "Sheet");
+}
+
 /// Cross-map frames and detached clipboards bind their actual owners; managed shares bind saved paths.
 #[test]
 fn permission_policy_stored_cross_map_clipboard_and_managed_share_targets() {
@@ -3026,6 +3128,11 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let unsaved = Call::command("project.save", json!({}));
     for scope in [&standalone, &standalone_ask] {
         let error = s.run_scoped(scope.clone(), &unsaved).unwrap_err();
+        assert_eq!(
+            rustgis_data::error::ErrorCode::from_message(&error),
+            Some(rustgis_data::error::ErrorCode::ProjectPathRequired),
+            "{error}"
+        );
         assert!(
             error.contains("was not run: this project hasn't been saved yet; use Save As (project.saveAs with a path).")
                 && !error.contains("already exists")
@@ -3665,4 +3772,22 @@ fn an_approved_element_name_is_bound_to_its_element() {
         assert!(s.run_permitted(scope, approved.allow(), &call).is_err(), "{command}");
         assert_eq!(serde_json::to_value(&s.project.layouts).unwrap(), before, "{command}");
     }
+}
+
+#[test]
+fn scoped_shape_preview_conditions_keep_the_owner_default_for_arrays() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = super::with_raster();
+    s.map_mut().editing.settings.enabled = true;
+    s.map_mut()
+        .add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("preview points", rustgis_data::GeometryType::Point, vec![])));
+    let params = json!({"layer": ["preview points"], "row": 0, "kind": "circle"});
+    let direct = s.run("edit.previewShapeConversion", &params).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&direct), Some(ErrorCode::WrongLayerType), "{direct}");
+    let full = Scope::agent(AgentAccess::Full, false, "preview-array-default", None, Arc::new(Live(AtomicBool::new(true))));
+    let error = s
+        .start_scoped_archive_read(full, &Call::command("edit.previewShapeConversion", params), None)
+        .err()
+        .expect("the owner-default raster must be refused before preparing the read");
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
 }

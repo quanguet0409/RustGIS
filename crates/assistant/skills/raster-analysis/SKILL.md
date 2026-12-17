@@ -19,7 +19,7 @@ Based on the RustGIS user guide, Analysis › Imagery (`read_doc` `{"page": "use
    refuses others. For a series of dates use `cube.reduce` or `cube.trend`, described in `user-guide/analysis.md`
    under Trend analysis and Summarising a data cube over time; `stac.addCube` only draws the dates on the time slider.
 2. **One grid.** Rasters are compared cell by cell, so put them on one grid first. `raster.change` puts the second
-   raster's cells onto the first's by nearest neighbour and doesn't say so: when the two differ in coordinate system or
+   raster's cells onto the first's by nearest neighbour and says so: when the two differ in coordinate system or
    cell size, or their cells don't line up or cover different areas, first put the later one on the earlier one's grid
    with `raster.project` `{"layer": LATER, "grid": EARLIER, "resampling": "bilinear", "name": N}` (`"nearest"` or
    `"mode"` for classes, `"average"` going to coarser cells).
@@ -34,15 +34,23 @@ Based on the RustGIS user guide, Analysis › Imagery (`read_doc` `{"page": "use
    - `raster.change` `{"before": A, "after": B, "method": "difference"}`: make the index of each date first, then
      compare the two index layers (`band` is 1-based, default 1). `difference` is after minus before, so a burn shows
      as a drop in `nbr`; `ratio` is after over before and `percent` the change as a percentage of before, and both
-     leave a cell where before is 0 without a value. A cell either raster draws see-through has no value.
+     leave a cell where before is 0 without a value, and say how many. A cell of the earlier raster with a value, outside
+     the later one, is left without a value too, and counted; a cell either raster draws see-through has no value, not
+     counted. With no cell left the command is refused.
    - `raster.function` `{"layer": L, "function": "slope", "units": "degrees"}`: `slope`, `aspect` and `hillshade` of
      an elevation raster, in the unit of its cell size: metres on a geographic one (`zFactor` converts, 0.3048 for feet),
      and slopes come out too low on a Web Mercator one, so project that first; `bandMath` takes
      `"expression": "(b4-b3)/(b4+b3)"` over one raster's bands; `remap` and `threshold` make classes.
 4. **By zone.** `gp.zonalStats` `{"raster": R, "polygons": Z, "stats": ["mean", "count"], "output": N}` adds a copy of the
    polygons with a field per statistic (`stats` defaults to mean, min, max, sum, count and stddev; `bands` to band 1).
-   The polygons need not be in the raster's coordinate system. Only the selected polygons are used when the layer has a
-   selection: clear it first with `select.clear` unless the user meant it. A cell counts when its centre is inside the
+   The polygons need not be in the raster's coordinate system. When `Z` has a selection, only the selected polygons
+   are used. If the user wants all polygons, check `list_layers` first. If it reports `"streamed": true`
+   for `Z`, stop before clearing or running the tool. Explain that a selection can return on the next
+   read even when `"selected": 0`. Ask before using Load All Features (`layer.loadAll`), which loads
+   the whole polygon layer into memory and clears its selection.
+   If the user wants all polygons in a fully loaded layer, clear only that layer's selection with
+   `select.rows` `{"layer": Z, "rows": [], "mode": "subset"}`.
+   The default mode clears other layers' selections too. A cell counts when its centre is inside the
    polygon, and a polygon with a count of 0 has empty statistics: it lies off the raster, over cells without a value,
    is too small to hold a cell centre, or its geometry is invalid. For the area of each land-cover class in each zone
    use the `tabulateArea` tool (`describe_tool`, then `run_tool`): the mean of class codes means nothing.

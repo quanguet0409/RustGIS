@@ -49,9 +49,9 @@ pub use density::{
 pub use parallel::scratch_budget;
 pub use parameters::StatisticList;
 pub use tools::{
-    DEGREES_HOLD, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, beyond_degrees, fields_read, find_field_case_insensitive, holds_coordinates,
-    in_its_units, layer_raster_crs, max_buffer_bytes, min_pad, param_applies, past_pole, points_from, points_held_in_degrees, points_in,
-    projected_crs, raster_crs, raster_crs_in, simplify_geometry, zonal_bands,
+    DEGREES_HOLD, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read, find_field_case_insensitive,
+    holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around, param_applies, past_pole,
+    points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry, whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
@@ -222,6 +222,20 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// A layer read a piece at a time rather than whole, for a tool that keeps none of its
+    /// features once it is done with them (Clip's input): each piece in turn, every row of it, in
+    /// the layer's order and the system the run works in, to `visit`; [`Inputs::dataset`] then
+    /// gives the layer with no features, its fields and system as whole. `None` where the layer
+    /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
+    fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
+    /// The rings that loop around a pole in the pieces [`Inputs::pieces`] gave of `layer`, and the
+    /// features that have any ([`rustgis_data::pole_loop_count`]): [`Inputs::dataset`] has none of
+    /// those features left to count them in. `None` where the layer was read whole.
+    fn pieces_pole_loops(&self, _layer: &str) -> Option<(usize, usize)> {
+        None
+    }
     /// A raster layer by name.
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
@@ -337,6 +351,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "pointsAlongLines",
     "near",
     // Grids and zones on rasters, from the system's own coordinates (#2032 C2e-4).
+    "lidarGrid",
     "idwInterpolation",
     "kriging",
     "kernelDensity",
@@ -345,6 +360,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     // A point's x and y in the system's own unit, areas and lengths still on the ground; networks
     // searched on the ground, kept under the layer as it is held (#2032 C2e-5).
     "calculateGeometry",
+    "traceNetwork",
     "serviceArea",
     "odCostMatrix",
 ];
@@ -910,7 +926,7 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
     // Each layer once, with every row the tool reads of it through any of the names it was given
     // by (Spatial Join may read one layer as target and join, through different selections):
     // `None` for all of them.
-    let mut reads: Vec<(&rustgis_data::Dataset, Option<Vec<usize>>)> = Vec::new();
+    let mut reads: Vec<(&rustgis_data::Dataset, Option<Vec<usize>>, Option<(usize, usize)>)> = Vec::new();
     let (mut layers, mut rings, mut features) = (Vec::new(), 0usize, 0usize);
     let params =
         spec.params.iter().filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::VectorLayer));
@@ -922,16 +938,16 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
         }
         let selected = inputs.selection(name);
         let these = if selected.is_empty() || reads_all_rows(spec.id, param.name) { None } else { Some(selected.to_vec()) };
-        match reads.iter_mut().find(|(s, _)| std::ptr::eq(*s, ds)) {
-            Some((_, rows)) => match (rows.as_mut(), these) {
+        match reads.iter_mut().find(|(s, ..)| std::ptr::eq(*s, ds)) {
+            Some((_, rows, _)) => match (rows.as_mut(), these) {
                 (Some(rows), Some(these)) => rows.extend(these),
                 (Some(_), None) => *rows = None,
                 (None, _) => {}
             },
-            None => reads.push((ds, these)),
+            None => reads.push((ds, these, inputs.pieces_pole_loops(name))),
         }
     }
-    for (ds, rows) in reads {
+    for (ds, rows, pieced) in reads {
         let rows: Box<dyn Iterator<Item = usize>> = match rows {
             None => Box::new(0..ds.features.len()),
             Some(mut rows) => {
@@ -942,6 +958,7 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
         };
         let geometries = rows.take_while(|_| control::check().is_ok()).filter_map(|r| ds.features.geometry(r));
         let (r, f) = rustgis_data::pole_loop_count(geometries);
+        let (r, f) = pieced.map_or((r, f), |(pr, pf)| (r + pr, f + pf));
         if r > 0 {
             layers.push(ds.name.as_str());
             rings += r;
@@ -993,8 +1010,12 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
 
 /// Refuses latitudes outside the Earth, including infinities, instead of clamping them to a pole.
 pub fn validate_latitudes(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usize>) -> Result<(), String> {
-    let invalid = rows
-        .into_iter()
+    refuse_latitudes(&ds.name, latitudes_past(ds, rows))
+}
+
+/// The features of `rows` with a latitude [`validate_latitudes`] refuses.
+fn latitudes_past(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usize>) -> usize {
+    rows.into_iter()
         .filter(|&row| {
             let mut invalid = false;
             if let Some(g) = ds.features.geometry(row) {
@@ -1002,12 +1023,13 @@ pub fn validate_latitudes(ds: &rustgis_data::Dataset, rows: impl IntoIterator<It
             }
             invalid
         })
-        .count();
+        .count()
+}
+
+/// The refusal of the layer `name` where `invalid` of its features have a latitude past ±90°.
+fn refuse_latitudes(name: &str, invalid: usize) -> Result<(), String> {
     if invalid > 0 {
-        Err(format!(
-            "'{name}' has {invalid} feature(s) with a latitude past ±90°; repair their coordinates before analysis",
-            name = ds.name
-        ))
+        Err(format!("'{name}' has {invalid} feature(s) with a latitude past ±90°; repair their coordinates before analysis"))
     } else {
         Ok(())
     }
